@@ -11,7 +11,7 @@ from scripts.push_kaggle_pretrain import KERNELS, SFT_KERNELS, SUBMISSION_PREFIX
 
 from parth.data.shards import sha256_file
 from parth.train.checkpoint import Checkpoints
-from parth.train.local_checkpoint import POINTER, read_checkpoint
+from parth.train.local_checkpoint import POINTER, read_checkpoint, valid_cursor
 from parth.train.throughput import Decoder
 
 
@@ -72,7 +72,7 @@ def archive(ref, args, previous, limit):
             raise ValueError(f"expected one output checkpoint for {ref}, found {len(matches)}")
         meta, state = read_checkpoint(matches[0].parent)
         if (meta["backend"] != args.backend or meta["checkpoint_run"] != args.checkpoint_run
-                or not previous < meta["step"] <= limit or meta["row"] != meta["step"] * meta["batch_rows"]
+                or not previous < meta["step"] <= limit or not valid_cursor(meta)
                 or sha256_file(state) != meta["sha256"]):
             raise ValueError(f"invalid or non-advancing checkpoint from {ref}")
         store = Checkpoints(args.checkpoint_repo)

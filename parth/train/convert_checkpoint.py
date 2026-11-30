@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from dataclasses import asdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -9,7 +10,8 @@ import numpy as np
 
 from parth.data.shards import sha256_file
 
-from .local_checkpoint import LocalCheckpoints, read_checkpoint
+from .local_checkpoint import LocalCheckpoints, read_checkpoint, valid_cursor
+from .schedule import WSD
 from .throughput import Decoder
 
 
@@ -101,38 +103,53 @@ def tpu_to_cuda(source, destination, model, step, lr):
                destination)
 
 
-def convert_checkpoint(source, destination):
+def convert_checkpoint(source, destination, *, batch_rows=None, schedule=None, checkpoint_run=None):
     if destination.exists():
         raise ValueError(f"destination already exists: {destination}")
     meta, file = read_checkpoint(source)
     if sha256_file(file) != meta["sha256"]:
         raise ValueError("source checkpoint checksum mismatch")
     model = Decoder(**meta["model"])
-    step = meta["step"]
-    if step < 1 or meta["row"] != step * meta["batch_rows"]:
+    if not valid_cursor(meta):
         raise ValueError("invalid checkpoint data cursor")
+    optimizer_step = meta["step"] + meta.get("optimizer_step_offset", 0)
+    old_batch = meta["batch_rows"]
+    if batch_rows is not None:
+        if meta["backend"] != "cuda" or batch_rows <= old_batch or batch_rows % 8:
+            raise ValueError("migration requires CUDA input and a larger global batch divisible by 8")
+        step, offset = divmod(meta["row"], batch_rows)
+        meta.update(batch_rows=batch_rows, step=step, row_offset=offset,
+                    optimizer_step_offset=optimizer_step - step,
+                    schedule=asdict(schedule.pin_units(batch_rows) if schedule else
+                                    WSD(**meta["schedule"]).pin_units(old_batch)))
+    elif schedule is not None:
+        raise ValueError("a replacement schedule requires --batch-rows")
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=destination.parent) as directory:
         output = Path(directory)
         if meta["backend"] == "cuda":
             state = output / "converted.npz"
-            cuda_to_tpu(file, state, model, step)
+            cuda_to_tpu(file, state, model, optimizer_step)
             meta["backend"] = "tpu"
         else:
-            from .schedule import WSD
-
             state = output / "converted.pt"
-            tpu_to_cuda(file, state, model, step, WSD(**meta["schedule"]).lr(step - 1))
+            tpu_to_cuda(file, state, model, optimizer_step,
+                        WSD(**meta["schedule"]).lr(meta["row"] - old_batch, old_batch))
             meta["backend"] = "cuda"
-        LocalCheckpoints(destination).save(meta["checkpoint_run"], meta, state)
+        LocalCheckpoints(destination).save(checkpoint_run or meta["checkpoint_run"], meta, state)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="Local checkpoint directory")
     parser.add_argument("destination", type=Path, help="New local checkpoint directory")
+    parser.add_argument("--batch-rows", type=int, help="Larger global batch for TPU v5e-8 migration")
+    parser.add_argument("--schedule", type=Path, help="WSD JSON in destination-batch steps")
+    parser.add_argument("--checkpoint-run", help="Name for the converted checkpoint run")
     args = parser.parse_args()
-    convert_checkpoint(args.source, args.destination)
+    schedule = WSD(**json.loads(args.schedule.read_text())) if args.schedule else None
+    convert_checkpoint(args.source, args.destination, batch_rows=args.batch_rows, schedule=schedule,
+                       checkpoint_run=args.checkpoint_run)
 
 
 if __name__ == "__main__":

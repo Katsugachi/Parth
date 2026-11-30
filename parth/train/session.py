@@ -34,7 +34,7 @@ def train(args, session, batches, checkpoints, driver):
         now = monotonic()
         if leader:
             stop = (now >= args.deadline or row + batch_rows > batches.rows
-                    or session.schedule.finished(step)
+                    or session.schedule.finished(row, batch_rows)
                     or (args.max_steps is not None and step >= args.max_steps))
             save = bool(history) and step != last_saved and (stop or now - last_checkpoint >= args.checkpoint_seconds)
         else:
@@ -54,7 +54,7 @@ def train(args, session, batches, checkpoints, driver):
             last_saved = step
         if stop:
             break
-        lr = session.schedule.lr(step)
+        lr = session.schedule.lr(row, batch_rows)
         loss = driver.step(batches.training_batch(row, batch_rows) if leader else None, lr)
         if not math.isfinite(loss):
             raise RuntimeError(f"non-finite loss at step {step + 1}")

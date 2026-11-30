@@ -8,6 +8,15 @@ DIRECTORY = "parth-checkpoint"
 POINTER = "latest.json"
 
 
+def valid_cursor(meta):
+    step, row, batch = meta["step"], meta["row"], meta["batch_rows"]
+    offset = meta.get("row_offset", 0)
+    adam_offset = meta.get("optimizer_step_offset", 0)
+    return (all(type(value) is int for value in (step, row, batch, offset, adam_offset))
+            and step >= 0 and row > 0 and 0 <= offset < batch
+            and row == step * batch + offset and adam_offset >= 0 and step + adam_offset > 0)
+
+
 def read_checkpoint(directory):
     meta = json.loads((directory / POINTER).read_text())
     suffix = {"cuda": "pt", "tpu": "npz"}[meta["backend"]]

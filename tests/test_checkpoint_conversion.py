@@ -3,12 +3,14 @@ import unittest
 from dataclasses import asdict
 from importlib.util import find_spec
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 
 from parth.train.convert_checkpoint import convert_checkpoint
-from parth.train.local_checkpoint import LocalCheckpoints, read_checkpoint
+from parth.train.local_checkpoint import LocalCheckpoints, read_checkpoint, valid_cursor
 from parth.train.schedule import WSD
+from parth.train.session import Session, train
 from parth.train.throughput import Decoder
 
 
@@ -83,3 +85,77 @@ class CheckpointConversionTest(unittest.TestCase):
             nested_meta, nested_state = read_checkpoint(nested)
             self.assertEqual(nested_meta["sha256"], tpu_meta["sha256"])
             self.assertTrue(nested_state.is_file())
+
+            migrated = root / "migrated"
+            schedule = WSD(peak=0.002, warmup=4)
+            convert_checkpoint(root / "cuda", migrated, batch_rows=8, schedule=schedule, checkpoint_run="test-tpu")
+            initial, migrated_file = read_checkpoint(migrated)
+            self.assertTrue(valid_cursor(initial))
+            self.assertEqual((initial["step"], initial["row"], initial["row_offset"], initial["optimizer_step_offset"]),
+                             (0, 2, 2, 1))
+            self.assertEqual(initial["checkpoint_run"], "test-tpu")
+            migrated_state = read_state(migrated_file, init, jax.random.key(17))
+            for before, after in zip(jax.tree.leaves((params, first, second, count)),
+                                     jax.tree.leaves(migrated_state), strict=True):
+                np.testing.assert_array_equal(before, after)
+
+            from parth.train.tpu import TpuDriver
+
+            devices = jax.local_devices(backend="cpu")[:1]
+            args = SimpleNamespace(seed=17, devices=1, batch_per_device=8, resume_from=None, deadline=float("inf"),
+                                   max_steps=1, checkpoint_seconds=1800, backend="tpu", log_every=1,
+                                   scratch=root, checkpoint_run="test-tpu")
+            identity = {key: initial[key] for key in ("backend", "model", "batch_rows", "row_offset",
+                                                      "optimizer_step_offset")}
+            session = Session(model, WSD(**initial["schedule"]), identity, initial, migrated_file)
+            driver = TpuDriver(args, session, devices)
+            step = driver.step
+            calls = []
+
+            def record(lr_batch, lr):
+                calls.append(lr)
+                return step(lr_batch, lr)
+
+            driver.step = record
+            batch = np.arange(8 * 9, dtype=np.int32).reshape(8, 9) % model.vocab
+
+            def training_batch(row, count):
+                self.assertEqual((row, count), (2, 8))
+                return batch
+
+            output = root / "resumed"
+            train(args, session, SimpleNamespace(rows=10, training_batch=training_batch), LocalCheckpoints(output),
+                  driver)
+            self.assertEqual(calls, [schedule.lr(2, 8)])
+            resumed, resumed_file = read_checkpoint(output)
+            self.assertTrue(valid_cursor(resumed))
+            self.assertEqual((resumed["step"], resumed["row"]), (1, 10))
+            self.assertEqual(read_state(resumed_file, init, jax.random.key(17))[-1].item(), 2)
+            TpuDriver(args, Session(model, schedule, identity, resumed, resumed_file), devices)
+
+    def test_schedule_rescales_warmup_and_decay_in_token_units(self):
+        schedule = WSD(peak=0.001, warmup=40, decay_start=2001, decay_steps=102)
+        migrated = schedule.pin_units(2)
+        self.assertEqual(migrated.unit_rows, 2)
+        self.assertAlmostEqual(migrated.lr(4012, 8), schedule.lr(2009))
+        self.assertFalse(migrated.finished(4205, 8))
+        self.assertTrue(migrated.finished(4206, 8))
+
+
+class ScheduleBoundaryTest(unittest.TestCase):
+    def test_sub_batch_decay_anchor_keeps_original_warmup_rate(self):
+        schedule = WSD(peak=0.001, warmup=8, decay_start=1, decay_steps=16)
+        migrated = schedule.pin_units(2)
+        self.assertAlmostEqual(migrated.lr(2, 8), schedule.lr(4))
+
+    def test_batch_crossing_decay_start_uses_decay_rate_at_endpoint(self):
+        schedule = WSD(peak=0.001, warmup=0, decay_start=3, decay_steps=2)
+        migrated = schedule.pin_units(2)
+        self.assertAlmostEqual(migrated.lr(0, 8), 0.0005)
+        self.assertEqual(migrated.lr(2, 8), 0)
+
+    def test_exact_decay_end_is_finished_at_an_unaligned_cursor(self):
+        schedule = WSD(peak=0.001, warmup=0, decay_start=1, decay_steps=7)
+        migrated = schedule.pin_units(2)
+        self.assertFalse(migrated.finished(15, 24))
+        self.assertTrue(migrated.finished(16, 24))

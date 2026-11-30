@@ -186,10 +186,30 @@ It preserves FP32 weights, both AdamW moments and the optimizer step, data
 cursor, schedule, and data identity. CUDA loss scaling is saved for an
 immediate round trip; when converting a native TPU save, the CUDA scaler
 starts at its default. FP16 and BF16 training are not numerically identical.
-The trainer still requires the original global batch size when resuming:
-choose device and per-device batch counts whose product matches the converted
-checkpoint's `batch_rows`. This command does not publish or replace an
-existing checkpoint run.
+To move from a T4 global batch of two rows to eight TPU replicas:
+
+```sh
+python -m parth.train.convert_checkpoint path/to/cuda/parth-checkpoint path/to/tpu/parth-checkpoint \
+  --batch-rows 8 --checkpoint-run main-tpu
+```
+
+The next TPU batch starts at the exact saved row, even when that row is not
+divisible by eight. The reported step is the number of full TPU batches
+represented by the consumed tokens; the WSD position uses the exact token
+cursor. The AdamW update count is retained separately for bias correction.
+By default, warmup and decay retain their original token budgets. The next
+batch's rate is sampled at its endpoint, and no batch starts at or after the
+decay end. Use `--schedule path/to/wsd.json` to
+select a TPU-specific WSD configuration (for example
+`{"peak": 0.0003, "warmup": 10}`, in TPU batch units).
+
+For offline Kaggle resume, mount the converted `parth-checkpoint` directory
+alongside the same pinned data, and pass
+`--checkpoint-run main-tpu --kaggle-resume-step STEP` to the TPU trainer
+(use the converted `latest.json` step, eight devices, and one row per device
+for `--batch-rows 8`). Leave the trainer's schedule overrides unset to use the
+converted schedule. Subsequent sessions must match the converted global batch.
+The converter does not publish or replace an existing checkpoint run.
 
 ## Post-training and manual chat
 
