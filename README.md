@@ -30,6 +30,65 @@ kaggle kernels logs --follow YOUR_KAGGLE_USER/parth-eval
 kaggle kernels output YOUR_KAGGLE_USER/parth-eval
 ```
 
+## Pretraining data
+
+Use Python 3.12 and install `requirements-data.txt`. The pipeline streams
+pinned Parquet inputs instead of downloading the corpora wholesale.
+
+```sh
+python -m pip install -r requirements-data.txt
+RAYON_NUM_THREADS=7 python -m parth.data.pipeline build \
+  --output runs/pilot-1b --tokens 1000000000
+python -m parth.data.pipeline publish \
+  --output runs/pilot-1b --repo Katsugachi/parth-pretrain-tokens --run pilot-1b
+python -m parth.data.pipeline verify \
+  --repo Katsugachi/parth-pretrain-tokens --run pilot-1b
+```
+
+Use an HF write token in `HF_TOKEN` to publish, and a read token to verify or
+stream; in Kaggle, inject it from notebook secrets. The uploader refuses public
+datasets and existing run names. Keep the dataset private and observe the
+original source licenses and attribution in the manifest.
+
+| Source | Target token share |
+| --- | ---: |
+| Ultra-FineWeb English | 54% |
+| FineWeb-Edu 100BT | 24% |
+| UltraData-Math L3 synthetic Q&A | 8% |
+| Cosmopedia v2 | 8% |
+| FineMath 4+ | 4% |
+| UltraData-Code L2 Python | 1% |
+| UltraChat `train_sft` | 1% |
+
+Both tokenizer sampling and shard generation discard documents that match a
+normalized 13-word sequence from ARC-Easy/Challenge, HellaSwag, or PIQA
+test/validation data, or from either complete ArithMark release. This is an exact
+overlap filter, not a guarantee against paraphrases or overlaps shorter than 13
+words. The 32,768-token byte-level BPE splits digits and includes chat-role and
+document-end tokens. The builder packs EOS-delimited documents into 2,048-token
+sequences (no padding); only the final document may be cut at the rounded-down
+budget. The manifest records actual mix, benchmark and source revisions, filter
+counts, sequence dimensions, token counts, and checksums.
+
+For larger or parallel builds, split the source files with the same `--seed`
+and `--parts`, a different `--part` (0-indexed) per job, and the same
+`--tokenizer` pointing to the pilot's `tokenizer.json`. Give each part its
+own output directory, budget, and remote run name. Partitions are disjoint by
+source file, not by text. If an input runs out, the other inputs absorb its
+share. Publish and verify each part before removing its local shards.
+
+Read one verified NumPy `uint16[sequences, sequence_length]` shard at a time
+without caching the whole run on the TPU VM:
+
+```python
+from parth.data.hub import RemoteRun
+
+run = RemoteRun("Katsugachi/parth-pretrain-tokens", "pilot-1b", revision="COMMIT_SHA")
+for shard in run.iter_shards():
+    # Batch rows for the trainer, casting IDs to its preferred integer dtype.
+    ...
+```
+
 ## Training throughput
 
 The benchmark trains a 138.4M-parameter Llama-style decoder (32,768-token
