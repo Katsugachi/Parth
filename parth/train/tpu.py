@@ -101,7 +101,8 @@ class TpuDriver:
             self.state = jax.pmap(init, **replica)(jnp.broadcast_to(key, (self.devices,)))
         else:
             state = read_state(session.state or session.base, init, key)
-            if session.state is not None and state[-1].item() != session.initial["step"]:
+            if (session.state is not None
+                    and state[-1].item() != session.initial["step"] + session.initial.get("optimizer_step_offset", 0)):
                 raise ValueError("TPU optimizer step does not match checkpoint metadata")
             if session.base is not None:
                 params = state[0]

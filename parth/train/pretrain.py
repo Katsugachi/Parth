@@ -11,6 +11,7 @@ from time import monotonic
 
 from .chat import SFT
 from .data import resolve_mounted, resolve_runs
+from .local_checkpoint import valid_cursor
 from .schedule import WSD
 from .session import Session
 from .throughput import Decoder
@@ -64,8 +65,9 @@ def prepare(args, checkpoints):
     if meta:
         if any(meta[key] != value for key, value in identity.items()):
             raise ValueError("backend, model, batch size, seed or data differs from the saved run")
-        if meta["step"] < 1 or meta["row"] != meta["step"] * identity["batch_rows"]:
+        if not valid_cursor(meta):
             raise ValueError("invalid checkpoint data cursor")
+        identity.update((key, meta[key]) for key in ("row_offset", "optimizer_step_offset") if key in meta)
         schedule = WSD(**meta["schedule"])
         if ((args.peak_lr is not None and args.peak_lr != schedule.peak)
                 or (args.warmup_steps is not None and args.warmup_steps != schedule.warmup)):
@@ -75,7 +77,7 @@ def prepare(args, checkpoints):
                        warmup=args.warmup_steps if args.warmup_steps is not None else 100)
     if args.decay_steps is not None:
         if schedule.decay_start is None:
-            schedule = schedule.begin_decay(meta["step"] if meta else 0, args.decay_steps)
+            schedule = schedule.begin_decay(meta["row"] / identity["batch_rows"] if meta else 0, args.decay_steps)
         elif schedule.decay_steps != args.decay_steps:
             raise ValueError("cannot change the length of an active decay")
     print(f"DATA revision={revision} runs={','.join(args.run)}", flush=True)
@@ -138,8 +140,8 @@ def main(argv=None):
         parser.error("--run accepts each data run only once")
     if bool(args.mounted_data) != bool(args.local_checkpoints):
         parser.error("--mounted-data and --local-checkpoints must be used together")
-    if args.kaggle_resume_step and not args.mounted_data:
-        parser.error("--kaggle-resume-step requires Kaggle inputs")
+    if args.kaggle_resume_step is not None and (args.kaggle_resume_step < 0 or not args.mounted_data):
+        parser.error("--kaggle-resume-step must be nonnegative and requires Kaggle inputs")
     if args.mounted_data and (args.resume_from or args.data_revision):
         parser.error("Kaggle mounts pin their own data and checkpoint revisions")
     if args.sft and (not args.base_run or not args.base_step or args.base_step < 1
@@ -156,7 +158,7 @@ def main(argv=None):
             from .local_checkpoint import LocalCheckpoints
 
             checkpoints = LocalCheckpoints(args.local_checkpoints,
-                                           args.mounted_data if args.kaggle_resume_step else None,
+                                           args.mounted_data if args.kaggle_resume_step is not None else None,
                                            args.kaggle_resume_step)
         else:
             from .checkpoint import Checkpoints
