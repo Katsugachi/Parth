@@ -143,6 +143,29 @@ class CheckpointConversionTest(unittest.TestCase):
 
 
 class ScheduleBoundaryTest(unittest.TestCase):
+    def test_saved_checkpoint_with_integral_float_milestones(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = root / "state.npz"
+            np.savez(state)
+            target = root / "parth-checkpoint"
+            LocalCheckpoints(target).save(
+                "legacy", {"backend": "tpu", "step": 80, "row": 640, "loss": 3,
+                           "schedule": {"peak": 0.001, "warmup": 25.0, "decay_start": 75.0, "decay_steps": 10.0}},
+                state,
+            )
+            meta, _ = read_checkpoint(target)
+            schedule = WSD(**meta["schedule"])
+            self.assertEqual(schedule, WSD(0.001, 25, 75, 10))
+            self.assertTrue(all(type(getattr(schedule, name)) is int
+                                for name in ("warmup", "decay_start", "decay_steps")))
+            self.assertFalse(schedule.finished(640, 8))
+
+    def test_nonintegral_milestones_are_rejected(self):
+        for field in ("warmup", "decay_start", "decay_steps"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                WSD(**dict({"warmup": 25, "decay_start": 75, "decay_steps": 10}, **{field: 2.5}))
+
     def test_sub_batch_decay_anchor_keeps_original_warmup_rate(self):
         schedule = WSD(peak=0.001, warmup=8, decay_start=1, decay_steps=16)
         migrated = schedule.pin_units(2)
