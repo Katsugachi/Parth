@@ -68,9 +68,10 @@ def archive(ref, args, previous, limit):
             raise ValueError(f"invalid or non-advancing checkpoint from {ref}")
         store = Checkpoints(args.checkpoint_repo)
         saved = store.latest(args.checkpoint_run)
-        if saved is None or saved["step"] < meta["step"]:
+        saved_step = saved["step"] if saved is not None else 0
+        if saved_step == previous:
             store.save(args.checkpoint_run, meta, state)
-        elif saved["step"] != meta["step"] or saved["sha256"] != meta["sha256"]:
+        elif saved is None or (saved["step"], saved["sha256"]) != (meta["step"], meta["sha256"]):
             raise ValueError("durable checkpoint conflicts with kernel output")
         print(f"Archived {ref}: step={meta['step']} row={meta['row']} loss={meta['loss']:.6f}", flush=True)
         return meta["step"]
@@ -99,8 +100,12 @@ def run(args):
     while progress["completed_step"] < limit:
         previous = progress["completed_step"]
         if progress["pending_version"] is None:
-            version, status, marker = latest_kernel(kernel)
             intent = progress.get("pending_submission")
+            if previous == 0 and intent is None:
+                saved = Checkpoints(args.checkpoint_repo).latest(args.checkpoint_run)
+                if saved is not None:
+                    raise ValueError("existing checkpoint run: reuse its workspace or choose a new --checkpoint-run")
+            version, status, marker = latest_kernel(kernel)
             if intent and marker == intent["id"] and version > intent["previous_version"]:
                 print(f"Recovered accepted Kaggle submission: {kernel}/{version} ({status})", flush=True)
                 progress["pending_version"] = version

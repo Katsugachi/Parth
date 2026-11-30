@@ -146,6 +146,8 @@ Restart the driver with the same arguments after a VM interruption. It
 reconciles an interrupted submission against the latest Kaggle version; do not push
 another version to the same slug while it runs. A failed Kaggle session stops
 the chain; the last archived checkpoint is still available on HF.
+A fresh workspace requires a new `--checkpoint-run` name. To continue an
+existing run, keep its original workspace and journal.
 
 ### Direct HF streaming
 
