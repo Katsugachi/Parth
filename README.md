@@ -89,6 +89,87 @@ for shard in run.iter_shards():
     ...
 ```
 
+### Build the 30B training set
+
+```sh
+RAYON_NUM_THREADS=7 python scripts/build_pretraining_parts.py \
+  --workspace runs/main-30b --pilot runs/pilot-1b
+```
+
+This reuses the pilot tokenizer and builds six approximately 5B-token parts
+with seed 83. It reserves all Parquet files opened by the pilot and assigns
+each remaining source file to at most one part. It also rejects exact
+tokenized pilot documents found in other source files, including a token-prefix
+match for the final partial pilot document. This does not detect paraphrases.
+The script retains a manifest receipt after each upload and deletes that part's
+local payload, keeping about 10 GB of raw shards on disk at a time. If a build
+is interrupted before completing a manifest, move its partial part directory
+aside before restarting.
+
+## Pretrain and resume
+
+Parth uses a tied-embedding
+138,437,376-parameter decoder with rotary embeddings, RMSNorm, SwiGLU and a
+2,048-token context. The trainer uses BF16 on eight TPU replicas or FP16 and
+gradient scaling on two T4s, with FP32 weights and AdamW state.
+
+### Kaggle: private mounts and automatic chaining
+
+On the VM, install `requirements-train.txt` and authenticate the Kaggle CLI.
+Keep `HF_TOKEN` on the VM for downloading HF shards and archiving checkpoints;
+Kaggle jobs use neither credentials nor internet access.
+
+```sh
+python -m scripts.mirror_kaggle_data --pilot runs/pilot-1b \
+  --parts runs/main-30b --workspace runs/kaggle-mirror
+python -m scripts.chain_kaggle_pretrain cuda --workspace runs/t4-pilot \
+  --tokens 9830400 --session-seconds 320 --timeout 1200 \
+  --run pilot-1b --dataset-source katsugachi/parth-pilot-1b-00 \
+  --checkpoint-run t4-pilot-native
+```
+
+The mirror waits for each 30B part's upload receipt and creates private datasets
+of up to 48 shard files each (plus a manifest and tokenizer). For a full run
+use `tpu`, list the data runs in order with repeated `--run` options, and mount
+their mirrors with repeated `--dataset-source` options. Mount only the
+immutable mirrors, not the pilot. The driver targets fixed slugs
+`katsugachi/parth-t4-pretrain-pilot` and `katsugachi/parth-pretrain-tpu`.
+
+Each session saves to `/kaggle/working/parth-checkpoint` about every 30 minutes
+and again on graceful stop. The VM waits for a successful run, verifies the
+output, archives it to the private `Katsugachi/parth-ckpt` repo, then pushes the
+next version with the prior output mounted via `kernel_sources`. The mounted
+checkpoint must match the expected step. The driver journals progress in its
+workspace and stops at the requested budget rounded down to a full batch.
+Restart the driver with the same arguments after a VM interruption; do not push
+another version to the same slug while it runs. A failed Kaggle session stops
+the chain; the last archived checkpoint is still available on HF.
+
+### Direct HF streaming
+
+Install `requirements-train.txt` on a CUDA PyTorch or TPU JAX machine with
+access to the private HF datasets and checkpoint repo:
+
+```sh
+python -m parth.train.pretrain tpu --checkpoint-run main-30b-tpu \
+  --run main-30b-part-00 --run main-30b-part-01 --run main-30b-part-02 \
+  --run main-30b-part-03 --run main-30b-part-04 --run main-30b-part-05
+```
+
+The trainer pins the data commit and run order, reads one shard at a time, and
+atomically saves the weights, optimizer, current step, and next data row after
+about 30 minutes and on graceful stop. Run the same command in the next
+session to continue. Each checkpoint run has one writer and must be resumed
+on the same backend; JAX and PyTorch checkpoint formats are not interchangeable.
+The default 8h40m trainer time limit leaves room for final checkpointing before
+Kaggle's 9h limit. A hard kill can lose work since the last durable checkpoint.
+
+The warmup–stable–decay schedule warms up for 100 steps, then holds the peak
+learning rate indefinitely. Pass `--decay-steps N` to start cosine decay from the
+checkpoint (or add `--checkpoint-run NEW --resume-from OLD` to fork without
+changing the stable run). The decay start and length are saved with the
+optimizer, so a resumed session continues the same schedule.
+
 ## Training throughput
 
 The benchmark trains a 138.4M-parameter Llama-style decoder (32,768-token

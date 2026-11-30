@@ -23,6 +23,10 @@ def main():
     build_args.add_argument("--parts", type=positive_int, default=1)
     build_args.add_argument("--part", type=int, default=0)
     build_args.add_argument("--tokenizer", type=Path, help="Reuse a tokenizer from another run")
+    build_args.add_argument("--exclude-manifest", type=Path, action="append", default=[],
+                            help="Reserve every source file used by an earlier run")
+    build_args.add_argument("--exclude-packed-run", type=Path, action="append", default=[],
+                            help="Also exclude exact tokenized documents from an earlier local run")
     publish_args = commands.add_parser("publish")
     publish_args.add_argument("--output", type=Path, required=True)
     verify_args = commands.add_parser("verify")

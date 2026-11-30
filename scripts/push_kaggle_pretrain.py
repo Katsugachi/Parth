@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+import argparse
+import base64
+import io
+import json
+import re
+import subprocess
+import tempfile
+import zipfile
+from pathlib import Path
+
+KERNELS = {"cuda": "katsugachi/parth-t4-pretrain-pilot", "tpu": "katsugachi/parth-pretrain-tpu"}
+
+
+def push(backend, datasets, trainer_args, timeout=32400, previous_step=None):
+    kernel = KERNELS[backend]
+    root = Path(__file__).resolve().parents[1]
+    bundle = io.BytesIO()
+    with zipfile.ZipFile(bundle, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for directory in ("parth/train", "parth/data"):
+            for path in sorted((root / directory).glob("*.py")):
+                archive.write(path, path.relative_to(root))
+    payload = base64.b64encode(bundle.getvalue()).decode("ascii")
+    arguments = [backend, *trainer_args,
+                 "--mounted-data", "/kaggle/input",
+                 "--local-checkpoints", "/kaggle/working/parth-checkpoint"]
+    if previous_step is not None:
+        arguments += ["--kaggle-resume-step", str(previous_step)]
+    code = f"""import base64
+import io
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+with tempfile.TemporaryDirectory(prefix='parth-code-') as root:
+    with zipfile.ZipFile(io.BytesIO(base64.b64decode({payload!r}))) as archive:
+        archive.extractall(root)
+    subprocess.run([sys.executable, '-u', '-m', 'parth.train.pretrain', *{arguments!r}], cwd=root, check=True)
+"""
+    metadata = {
+        "id": kernel, "title": kernel.split("/")[1].replace("-", " ").title(),
+        "code_file": "train_kernel.py", "language": "python", "kernel_type": "script",
+        "is_private": True, "enable_gpu": backend == "cuda", "enable_tpu": backend == "tpu",
+        "enable_internet": False, "dataset_sources": datasets, "competition_sources": [],
+        "kernel_sources": [kernel] if previous_step is not None else [],
+    }
+    accelerator = "TpuV5E8" if backend == "tpu" else "NvidiaTeslaT4"
+    with tempfile.TemporaryDirectory(prefix="parth-kaggle-train-") as path:
+        directory = Path(path)
+        (directory / "train_kernel.py").write_text(code, encoding="utf-8")
+        (directory / "kernel-metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+        output = subprocess.check_output(["kaggle", "kernels", "push", "--path", path, "--accelerator",
+                                          accelerator, "--timeout", str(timeout)], text=True)
+        print(output, end="", flush=True)
+        match = re.search(r"Kernel version (\d+) successfully pushed", output)
+        if not match or "could not be added" in output:
+            raise RuntimeError("Kaggle did not accept the kernel and all of its inputs")
+        return int(match[1])
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Submit a secret-free Parth training kernel.")
+    parser.add_argument("--dataset-source", action="append", required=True)
+    parser.add_argument("--previous-step", type=int)
+    parser.add_argument("--timeout", type=int, default=32400)
+    parser.add_argument("backend", choices=KERNELS)
+    parser.add_argument("trainer_args", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if not 1 <= args.timeout <= 32400 or (args.previous_step is not None and args.previous_step < 1):
+        parser.error("invalid timeout or previous step")
+    push(args.backend, args.dataset_source, args.trainer_args, args.timeout, args.previous_step)
+
+
+if __name__ == "__main__":
+    main()
