@@ -2,6 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -13,6 +14,7 @@ from parth.data.decontam import build_matcher
 from parth.data.shards import ShardWriter, read_shard
 from parth.train.chat import SFT, TARGET, chat_tokens
 from scripts.build_sft_data import training_row
+from scripts.chain_kaggle_pretrain import run as run_chain
 from scripts.manual_chat import reply
 from scripts.push_kaggle_pretrain import KERNELS, SFT_KERNELS, push
 
@@ -66,6 +68,30 @@ class PostTrainingTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "--base-kernel is required for the first SFT session"):
                 push("tpu", ["owner/chat-data"], ["--sft"])
             submit.assert_not_called()
+
+    def test_sft_chain_can_retry_same_workspace_with_base_kernel(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = SimpleNamespace(workspace=Path(directory), backend="cuda", tokens=4096,
+                                   run=["chat"], dataset_source=["owner/chat-data"], checkpoint_run="sft",
+                                   checkpoint_repo="owner/checkpoints", session_seconds=320, checkpoint_seconds=180,
+                                   timeout=1200, batch_per_device=1, log_every=20, warmup_steps=40,
+                                   base_run="base", base_step=10, base_kernel=None)
+            journal = args.workspace / "chain.json"
+            with (patch("scripts.chain_kaggle_pretrain.Checkpoints") as checkpoints,
+                  patch("scripts.chain_kaggle_pretrain.latest_kernel", return_value=(0, None, None)),
+                  patch("scripts.chain_kaggle_pretrain.await_session"),
+                  patch("scripts.chain_kaggle_pretrain.archive", return_value=1),
+                  patch("scripts.push_kaggle_pretrain.subprocess.check_output",
+                        return_value="Kernel version 1 successfully pushed.\n") as submit):
+                checkpoints.return_value.latest.return_value = None
+                with self.assertRaisesRegex(ValueError, "--base-kernel is required for the first SFT session"):
+                    run_chain(args)
+                self.assertFalse(journal.exists())
+                submit.assert_not_called()
+                args.base_kernel = KERNELS["cuda"]
+                run_chain(args)
+            submit.assert_called_once()
+            self.assertEqual(json.loads(journal.read_text())["completed_step"], 1)
 
     def test_kaggle_mounts_base_only_before_sft_resume(self):
         def submitted(command, **kwargs):

@@ -87,9 +87,12 @@ def archive(ref, args, previous, limit):
 
 
 def run(args):
+    sft = bool(getattr(args, "base_run", None))
+    if sft and not getattr(args, "base_kernel", None):
+        raise ValueError("--base-kernel is required for the first SFT session")
     args.workspace.mkdir(parents=True, exist_ok=True)
     journal = args.workspace / "chain.json"
-    kernel = (SFT_KERNELS if getattr(args, "base_run", None) else KERNELS)[args.backend]
+    kernel = (SFT_KERNELS if sft else KERNELS)[args.backend]
     step_tokens = Decoder().length * args.batch_per_device * (2 if args.backend == "cuda" else 8)
     limit = args.tokens // step_tokens
     if limit < 1:
