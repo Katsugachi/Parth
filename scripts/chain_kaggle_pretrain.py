@@ -5,13 +5,37 @@ import subprocess
 import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 
-from scripts.push_kaggle_pretrain import KERNELS, push
+from scripts.push_kaggle_pretrain import KERNELS, SUBMISSION_PREFIX, push
 
 from parth.data.shards import sha256_file
 from parth.train.checkpoint import Checkpoints
 from parth.train.local_checkpoint import POINTER, read_checkpoint
 from parth.train.throughput import Decoder
+
+
+def latest_kernel(kernel):
+    from kaggle.api.kaggle_api_extended import KaggleApi
+    from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelRequest
+    from requests.exceptions import HTTPError
+
+    api = KaggleApi()
+    api.authenticate()
+    request = ApiGetKernelRequest()
+    request.user_name, request.kernel_slug = kernel.split("/")
+    with api.build_kaggle_client() as client:
+        try:
+            result = client.kernels.kernels_api_client.get_kernel(request)
+        except HTTPError as error:
+            if error.response.status_code == 404:
+                return 0, None, None
+            raise
+    version = result.metadata.current_version_number
+    status = api.kernels_status(f"{kernel}/{version}").status.name
+    first_line = result.blob.source.partition("\n")[0]
+    marker = first_line.removeprefix(SUBMISSION_PREFIX) if first_line.startswith(SUBMISSION_PREFIX) else None
+    return version, status, marker
 
 
 def await_session(ref, logfile):
@@ -75,22 +99,45 @@ def run(args):
     while progress["completed_step"] < limit:
         previous = progress["completed_step"]
         if progress["pending_version"] is None:
-            arguments = ["--checkpoint-run", args.checkpoint_run, "--max-steps", str(limit),
-                         "--max-seconds", str(args.session_seconds), "--checkpoint-seconds",
-                         str(args.checkpoint_seconds), "--batch-per-device", str(args.batch_per_device),
-                         "--log-every", str(args.log_every), "--warmup-steps", str(args.warmup_steps)]
-            for name in args.run:
-                arguments += ["--run", name]
-            progress["pending_version"] = push(args.backend, args.dataset_source, arguments,
-                                               args.timeout, previous or None)
+            version, status, marker = latest_kernel(kernel)
+            intent = progress.get("pending_submission")
+            if intent and marker == intent["id"] and version > intent["previous_version"]:
+                print(f"Recovered accepted Kaggle submission: {kernel}/{version} ({status})", flush=True)
+                progress["pending_version"] = version
+            else:
+                if intent and version != intent["previous_version"]:
+                    raise RuntimeError(f"{kernel}/{version} does not match the journaled submission")
+                last_completed = progress.get("completed_version")
+                if last_completed is not None and version != last_completed:
+                    raise RuntimeError(f"{kernel}/{version} is not the last archived kernel version")
+                if status in ("QUEUED", "RUNNING"):
+                    raise RuntimeError(f"{kernel}/{version} is already {status}; refusing to replace it")
+                if intent is None:
+                    intent = {"id": uuid4().hex, "previous_version": version}
+                    progress["pending_submission"] = intent
+                    persist()
+                progress["pending_version"] = push_next(args, limit, previous, intent["id"])
+            progress.pop("pending_submission", None)
             persist()
         version = progress["pending_version"]
         ref = f"{kernel}/{version}"
         await_session(ref, args.workspace / f"version-{version}.log")
         progress["completed_step"] = archive(ref, args, previous, limit)
+        progress["completed_version"] = version
         progress["pending_version"] = None
         persist()
     print(f"Token budget reached: {progress['completed_step'] * step_tokens:,} tokens", flush=True)
+
+
+def push_next(args, limit, previous, submission_id):
+    arguments = ["--checkpoint-run", args.checkpoint_run, "--max-steps", str(limit),
+                 "--max-seconds", str(args.session_seconds), "--checkpoint-seconds",
+                 str(args.checkpoint_seconds), "--batch-per-device", str(args.batch_per_device),
+                 "--log-every", str(args.log_every), "--warmup-steps", str(args.warmup_steps)]
+    for name in args.run:
+        arguments += ["--run", name]
+    return push(args.backend, args.dataset_source, arguments, args.timeout, previous or None,
+                submission_id=submission_id)
 
 
 def main():

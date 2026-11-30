@@ -170,6 +170,8 @@ class PretrainingTest(unittest.TestCase):
                                    checkpoint_repo="owner/checkpoints", session_seconds=320, checkpoint_seconds=180,
                                    timeout=1200, batch_per_device=1, log_every=20, warmup_steps=40)
             with (patch("scripts.chain_kaggle_pretrain.push", side_effect=[2, 3]) as push,
+                  patch("scripts.chain_kaggle_pretrain.latest_kernel", side_effect=[
+                      (1, "COMPLETE", None), (2, "COMPLETE", None)]),
                   patch("scripts.chain_kaggle_pretrain.await_session"),
                   patch("scripts.chain_kaggle_pretrain.archive", side_effect=[1, 3]) as archive):
                 run_chain(args)
@@ -177,3 +179,26 @@ class PretrainingTest(unittest.TestCase):
             self.assertEqual([call.args[-1] for call in push.call_args_list], [None, 1])
             self.assertEqual([call.args[-1] for call in archive.call_args_list], [3, 3])
             self.assertEqual(json.loads((args.workspace / "chain.json").read_text())["completed_step"], 3)
+
+    def test_chain_recovers_kernel_accepted_before_vm_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = SimpleNamespace(workspace=Path(directory), backend="cuda", tokens=4096,
+                                   run=["pilot"], dataset_source=["owner/pilot"], checkpoint_run="validation",
+                                   checkpoint_repo="owner/checkpoints", session_seconds=320, checkpoint_seconds=180,
+                                   timeout=1200, batch_per_device=1, log_every=20, warmup_steps=40)
+            latest = (3, "COMPLETE", None)
+
+            def accept_then_interrupt(*args, submission_id):
+                nonlocal latest
+                latest = (4, "COMPLETE", submission_id)
+                raise KeyboardInterrupt
+
+            with (patch("scripts.chain_kaggle_pretrain.push", side_effect=accept_then_interrupt) as push,
+                  patch("scripts.chain_kaggle_pretrain.latest_kernel", side_effect=lambda kernel: latest),
+                  patch("scripts.chain_kaggle_pretrain.await_session"),
+                  patch("scripts.chain_kaggle_pretrain.archive", return_value=1) as archive):
+                with self.assertRaises(KeyboardInterrupt):
+                    run_chain(args)
+                run_chain(args)
+            self.assertEqual(push.call_count, 1)
+            self.assertEqual(archive.call_args.args[0], "katsugachi/parth-t4-pretrain-pilot/4")

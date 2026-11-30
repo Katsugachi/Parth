@@ -10,9 +10,10 @@ import zipfile
 from pathlib import Path
 
 KERNELS = {"cuda": "katsugachi/parth-t4-pretrain-pilot", "tpu": "katsugachi/parth-pretrain-tpu"}
+SUBMISSION_PREFIX = "# parth-submission: "
 
 
-def push(backend, datasets, trainer_args, timeout=32400, previous_step=None):
+def push(backend, datasets, trainer_args, timeout=32400, previous_step=None, *, submission_id=None):
     kernel = KERNELS[backend]
     root = Path(__file__).resolve().parents[1]
     bundle = io.BytesIO()
@@ -38,6 +39,8 @@ with tempfile.TemporaryDirectory(prefix='parth-code-') as root:
         archive.extractall(root)
     subprocess.run([sys.executable, '-u', '-m', 'parth.train.pretrain', *{arguments!r}], cwd=root, check=True)
 """
+    if submission_id is not None:
+        code = f"{SUBMISSION_PREFIX}{submission_id}\n{code}"
     metadata = {
         "id": kernel, "title": kernel.split("/")[1].replace("-", " ").title(),
         "code_file": "train_kernel.py", "language": "python", "kernel_type": "script",
