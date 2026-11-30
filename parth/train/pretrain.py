@@ -69,16 +69,19 @@ def prepare(args, checkpoints):
             raise ValueError("invalid checkpoint data cursor")
         identity.update((key, meta[key]) for key in ("row_offset", "optimizer_step_offset") if key in meta)
         schedule = WSD(**meta["schedule"])
+        batch_rows = identity["batch_rows"]
         if ((args.peak_lr is not None and args.peak_lr != schedule.peak)
-                or (args.warmup_steps is not None and args.warmup_steps != schedule.warmup)):
+                or (args.warmup_steps is not None
+                    and args.warmup_steps * batch_rows != schedule.warmup * (schedule.unit_rows or batch_rows))):
             raise ValueError("cannot change peak LR or warmup when resuming")
     else:
         schedule = WSD(peak=args.peak_lr if args.peak_lr is not None else (2e-5 if args.sft else 3e-4),
                        warmup=args.warmup_steps if args.warmup_steps is not None else 100)
     if args.decay_steps is not None:
         if schedule.decay_start is None:
-            schedule = schedule.begin_decay(meta["row"] / identity["batch_rows"] if meta else 0, args.decay_steps)
-        elif schedule.decay_steps != args.decay_steps:
+            schedule = schedule.begin_decay(meta["row"] if meta else 0, args.decay_steps, identity["batch_rows"])
+        elif (schedule.decay_steps * (schedule.unit_rows or identity["batch_rows"])
+              != args.decay_steps * identity["batch_rows"]):
             raise ValueError("cannot change the length of an active decay")
     print(f"DATA revision={revision} runs={','.join(args.run)}", flush=True)
     state = checkpoints.download(meta, args.scratch) if meta else None

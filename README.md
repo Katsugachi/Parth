@@ -195,10 +195,11 @@ python -m parth.train.convert_checkpoint path/to/cuda/parth-checkpoint path/to/t
 
 The next TPU batch starts at the exact saved row, even when that row is not
 divisible by eight. The reported step is the number of full TPU batches
-represented by the consumed tokens; the WSD position retains the fractional
-batch. The AdamW update count is retained separately for bias correction.
-By default, warmup and any decay milestones are rescaled to the new batch
-units, keeping their token budgets. Use `--schedule path/to/wsd.json` to
+represented by the consumed tokens; the WSD position uses the exact token
+cursor. The AdamW update count is retained separately for bias correction.
+By default, warmup and decay retain their original token budgets. The next
+batch's rate is sampled at its endpoint, and no batch starts at or after the
+decay end. Use `--schedule path/to/wsd.json` to
 select a TPU-specific WSD configuration (for example
 `{"peak": 0.0003, "warmup": 10}`, in TPU batch units).
 

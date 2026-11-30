@@ -126,7 +126,7 @@ class CheckpointConversionTest(unittest.TestCase):
             output = root / "resumed"
             train(args, session, SimpleNamespace(rows=10, training_batch=training_batch), LocalCheckpoints(output),
                   driver)
-            self.assertEqual(calls, [schedule.lr(2 / 8)])
+            self.assertEqual(calls, [schedule.lr(2, 8)])
             resumed, resumed_file = read_checkpoint(output)
             self.assertTrue(valid_cursor(resumed))
             self.assertEqual((resumed["step"], resumed["row"]), (1, 10))
@@ -135,6 +135,27 @@ class CheckpointConversionTest(unittest.TestCase):
 
     def test_schedule_rescales_warmup_and_decay_in_token_units(self):
         schedule = WSD(peak=0.001, warmup=40, decay_start=2001, decay_steps=102)
-        migrated = schedule.rescale(2, 8)
-        self.assertEqual((migrated.warmup, migrated.decay_start, migrated.decay_steps), (10, 500.25, 25.5))
-        self.assertAlmostEqual(migrated.lr(501.5), schedule.lr(2009))
+        migrated = schedule.pin_units(2)
+        self.assertEqual(migrated.unit_rows, 2)
+        self.assertAlmostEqual(migrated.lr(4012, 8), schedule.lr(2009))
+        self.assertFalse(migrated.finished(4205, 8))
+        self.assertTrue(migrated.finished(4206, 8))
+
+
+class ScheduleBoundaryTest(unittest.TestCase):
+    def test_sub_batch_decay_anchor_keeps_original_warmup_rate(self):
+        schedule = WSD(peak=0.001, warmup=8, decay_start=1, decay_steps=16)
+        migrated = schedule.pin_units(2)
+        self.assertAlmostEqual(migrated.lr(2, 8), schedule.lr(4))
+
+    def test_batch_crossing_decay_start_uses_decay_rate_at_endpoint(self):
+        schedule = WSD(peak=0.001, warmup=0, decay_start=3, decay_steps=2)
+        migrated = schedule.pin_units(2)
+        self.assertAlmostEqual(migrated.lr(0, 8), 0.0005)
+        self.assertEqual(migrated.lr(2, 8), 0)
+
+    def test_exact_decay_end_is_finished_at_an_unaligned_cursor(self):
+        schedule = WSD(peak=0.001, warmup=0, decay_start=1, decay_steps=7)
+        migrated = schedule.pin_units(2)
+        self.assertFalse(migrated.finished(15, 24))
+        self.assertTrue(migrated.finished(16, 24))

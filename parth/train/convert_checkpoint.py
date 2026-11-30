@@ -120,7 +120,8 @@ def convert_checkpoint(source, destination, *, batch_rows=None, schedule=None, c
         step, offset = divmod(meta["row"], batch_rows)
         meta.update(batch_rows=batch_rows, step=step, row_offset=offset,
                     optimizer_step_offset=optimizer_step - step,
-                    schedule=asdict(schedule or WSD(**meta["schedule"]).rescale(old_batch, batch_rows)))
+                    schedule=asdict(schedule.pin_units(batch_rows) if schedule else
+                                    WSD(**meta["schedule"]).pin_units(old_batch)))
     elif schedule is not None:
         raise ValueError("a replacement schedule requires --batch-rows")
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -133,7 +134,7 @@ def convert_checkpoint(source, destination, *, batch_rows=None, schedule=None, c
         else:
             state = output / "converted.pt"
             tpu_to_cuda(file, state, model, optimizer_step,
-                        WSD(**meta["schedule"]).lr(meta["row"] / meta["batch_rows"] - 1))
+                        WSD(**meta["schedule"]).lr(meta["row"] - old_batch, old_batch))
             meta["backend"] = "cuda"
         LocalCheckpoints(destination).save(checkpoint_run or meta["checkpoint_run"], meta, state)
 
