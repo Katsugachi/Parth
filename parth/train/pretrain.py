@@ -9,8 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
 
-from .checkpoint import Checkpoints
-from .data import resolve_runs
+from .data import resolve_mounted, resolve_runs
 from .schedule import WSD
 from .session import Session
 from .throughput import Decoder
@@ -28,7 +27,10 @@ def prepare(args, checkpoints):
     if meta and args.data_revision and args.data_revision != meta["data"]["revision"]:
         raise ValueError("data revision does not match checkpoint")
     revision = meta["data"]["revision"] if meta else args.data_revision
-    runs, revision, (length, tokenizer, vocab) = resolve_runs(args.dataset, args.run, revision)
+    if args.mounted_data:
+        runs, revision, (length, tokenizer, vocab) = resolve_mounted(args.mounted_data, args.run)
+    else:
+        runs, revision, (length, tokenizer, vocab) = resolve_runs(args.dataset, args.run, revision)
     if (length, vocab) != (model.length, model.vocab):
         raise ValueError("token shards do not match model length and vocabulary")
     args.seed = args.seed if args.seed is not None else (meta["seed"] if meta else 17)
@@ -84,6 +86,9 @@ def main(argv=None):
     parser.add_argument("--data-revision", help="Dataset commit; auto-pinned on the first session")
     parser.add_argument("--checkpoint-repo", default="Katsugachi/parth-ckpt")
     parser.add_argument("--checkpoint-run", required=True)
+    parser.add_argument("--mounted-data", type=Path, help="Read private data mounts instead of the Hub")
+    parser.add_argument("--local-checkpoints", type=Path, help="Write checkpoints to this local directory")
+    parser.add_argument("--kaggle-resume-step", type=int, help="Require this checkpoint step in the Kaggle inputs")
     parser.add_argument("--resume-from", help="Initialize a new checkpoint run from another run's latest step")
     parser.add_argument("--devices", type=int, help="Required local device count (TPU: 8, CUDA: 2)")
     parser.add_argument("--batch-per-device", type=int, default=1)
@@ -105,10 +110,25 @@ def main(argv=None):
         parser.error("device count, batch, durations and step limits must be positive")
     if len(set(args.run)) != len(args.run):
         parser.error("--run accepts each data run only once")
+    if bool(args.mounted_data) != bool(args.local_checkpoints):
+        parser.error("--mounted-data and --local-checkpoints must be used together")
+    if args.kaggle_resume_step and not args.mounted_data:
+        parser.error("--kaggle-resume-step requires Kaggle inputs")
+    if args.mounted_data and (args.resume_from or args.data_revision):
+        parser.error("Kaggle mounts pin their own data and checkpoint revisions")
     args.deadline = start + args.max_seconds
     with TemporaryDirectory(prefix="parth-train-", dir=args.scratch) as scratch:
         args.scratch = Path(scratch)
-        checkpoints = Checkpoints(args.checkpoint_repo)
+        if args.local_checkpoints:
+            from .local_checkpoint import LocalCheckpoints
+
+            checkpoints = LocalCheckpoints(args.local_checkpoints,
+                                           args.mounted_data if args.kaggle_resume_step else None,
+                                           args.kaggle_resume_step)
+        else:
+            from .checkpoint import Checkpoints
+
+            checkpoints = Checkpoints(args.checkpoint_repo)
         session, runs = prepare(args, checkpoints)
         if args.backend == "tpu":
             from .tpu import run_tpu

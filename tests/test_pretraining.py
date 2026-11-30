@@ -11,10 +11,12 @@ from parth.data.overlap import PackedOverlap
 from parth.data.shards import DTYPE, ShardWriter
 from parth.data.sources import SOURCES, plan_files
 from parth.train.checkpoint import Checkpoints
-from parth.train.data import Batches
+from parth.train.data import Batches, resolve_mounted
+from parth.train.local_checkpoint import DIRECTORY, LocalCheckpoints
 from parth.train.schedule import WSD
 from parth.train.session import Session, train
 from parth.train.throughput import Decoder
+from scripts.chain_kaggle_pretrain import run as run_chain
 
 
 class SourceRun:
@@ -121,3 +123,57 @@ class PretrainingTest(unittest.TestCase):
             self.assertEqual([op.path_in_repo for op in call["operations"]],
                              ["runs/pilot/step-000000002.pt", "runs/pilot/latest.json"])
             self.assertEqual(store.revision, "child")
+
+    def test_mounted_run_assembles_all_pieces_without_a_download(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with ShardWriter(root, sequence_length=2, shard_sequences=1) as writer:
+                writer.append(np.array([1, 2, 3, 4], dtype=DTYPE))
+            manifest = {
+                "format": "parth-uint16-v1", "dtype": "<u2", "sequence_length": 2, "total_tokens": 4,
+                "shards": writer.shards, "tokenizer": {"file": "tokenizer.json", "sha256": "same", "vocab_size": 16},
+            }
+            for i, entry in enumerate(writer.shards):
+                folder = root / "datasets" / f"piece-{i}"
+                folder.mkdir(parents=True)
+                (root / entry["file"]).replace(folder / entry["file"])
+                info = dict(manifest, kaggle_mirror={"run": "pilot", "revision": "source", "start": i, "end": i + 1})
+                (folder / "manifest.json").write_text(json.dumps(info))
+            runs, revisions, signature = resolve_mounted(root, ["pilot"])
+            self.assertEqual(revisions, {"pilot": "source"})
+            self.assertEqual(signature, (2, "same", 16))
+            self.assertEqual(Batches(runs, None).training_batch(0, 1).tolist(), [[1, 2, 3]])
+            (root / "datasets" / "piece-0" / "manifest.json").unlink()
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                resolve_mounted(root, ["pilot"])
+
+    def test_local_checkpoint_replaces_only_completed_state_and_seeks_exact_step(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            working = root / "notebooks" / "kernel" / DIRECTORY
+            writer = LocalCheckpoints(working)
+            state = root / "temporary.pt"
+            state.write_bytes(b"checkpoint one")
+            writer.save("pilot", {"backend": "cuda", "step": 1, "row": 2, "loss": 6}, state)
+            state.write_bytes(b"checkpoint two")
+            writer.save("pilot", {"backend": "cuda", "step": 2, "row": 4, "loss": 5}, state)
+            self.assertFalse((working / "step-000000001.pt").exists())
+            reader = LocalCheckpoints(root / "new", root, expected_step=2)
+            self.assertEqual(reader.download(reader.latest("pilot"), root).read_bytes(), b"checkpoint two")
+            with self.assertRaisesRegex(ValueError, "expected run or step"):
+                LocalCheckpoints(root / "new", root, expected_step=1).latest("pilot")
+
+    def test_chain_advances_the_previous_step_to_the_next_version_and_stops_at_budget(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = SimpleNamespace(workspace=Path(directory), backend="cuda", tokens=12_300,
+                                   run=["pilot"], dataset_source=["owner/pilot"], checkpoint_run="validation",
+                                   checkpoint_repo="owner/checkpoints", session_seconds=320, checkpoint_seconds=180,
+                                   timeout=1200, batch_per_device=1, log_every=20, warmup_steps=40)
+            with (patch("scripts.chain_kaggle_pretrain.push", side_effect=[2, 3]) as push,
+                  patch("scripts.chain_kaggle_pretrain.await_session"),
+                  patch("scripts.chain_kaggle_pretrain.archive", side_effect=[1, 3]) as archive):
+                run_chain(args)
+                run_chain(args)
+            self.assertEqual([call.args[-1] for call in push.call_args_list], [None, 1])
+            self.assertEqual([call.args[-1] for call in archive.call_args_list], [3, 3])
+            self.assertEqual(json.loads((args.workspace / "chain.json").read_text())["completed_step"], 3)

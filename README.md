@@ -108,11 +108,47 @@ aside before restarting.
 
 ## Pretrain and resume
 
-Install `requirements-train.txt` in a CUDA PyTorch or TPU JAX runtime (use the
-Kaggle accelerator image for the matching backend). Parth uses a tied-embedding
+Parth uses a tied-embedding
 138,437,376-parameter decoder with rotary embeddings, RMSNorm, SwiGLU and a
 2,048-token context. The trainer uses BF16 on eight TPU replicas or FP16 and
 gradient scaling on two T4s, with FP32 weights and AdamW state.
+
+### Kaggle: private mounts and automatic chaining
+
+On the VM, install `requirements-train.txt` and authenticate the Kaggle CLI.
+Keep `HF_TOKEN` on the VM for downloading HF shards and archiving checkpoints;
+Kaggle jobs use neither credentials nor internet access.
+
+```sh
+python -m scripts.mirror_kaggle_data --pilot runs/pilot-1b \
+  --parts runs/main-30b --workspace runs/kaggle-mirror
+python -m scripts.chain_kaggle_pretrain cuda --workspace runs/t4-pilot \
+  --tokens 9830400 --session-seconds 320 --timeout 1200 \
+  --run pilot-1b --dataset-source katsugachi/parth-pilot-1b-00 \
+  --checkpoint-run t4-pilot-native
+```
+
+The mirror waits for each 30B part's upload receipt and creates private datasets
+of up to 48 shard files each (plus a manifest and tokenizer). For a full run
+use `tpu`, list the data runs in order with repeated `--run` options, and mount
+their mirrors with repeated `--dataset-source` options. Mount only the
+immutable mirrors, not the pilot. The driver targets fixed slugs
+`katsugachi/parth-t4-pretrain-pilot` and `katsugachi/parth-pretrain-tpu`.
+
+Each session saves to `/kaggle/working/parth-checkpoint` about every 30 minutes
+and again on graceful stop. The VM waits for a successful run, verifies the
+output, archives it to the private `Katsugachi/parth-ckpt` repo, then pushes the
+next version with the prior output mounted via `kernel_sources`. The mounted
+checkpoint must match the expected step. The driver journals progress in its
+workspace and stops at the requested budget rounded down to a full batch.
+Restart the driver with the same arguments after a VM interruption; do not push
+another version to the same slug while it runs. A failed Kaggle session stops
+the chain; the last archived checkpoint is still available on HF.
+
+### Direct HF streaming
+
+Install `requirements-train.txt` on a CUDA PyTorch or TPU JAX machine with
+access to the private HF datasets and checkpoint repo:
 
 ```sh
 python -m parth.train.pretrain tpu --checkpoint-run main-30b-tpu \
@@ -120,17 +156,13 @@ python -m parth.train.pretrain tpu --checkpoint-run main-30b-tpu \
   --run main-30b-part-03 --run main-30b-part-04 --run main-30b-part-05
 ```
 
-For Kaggle, run `python scripts/push_kaggle_pretrain.py OWNER/SLUG tpu ...` with
-the same trainer flags. Use `cuda` instead of `tpu` for T4 x2. Attach the
-Kaggle secret named `HF_TOKEN` to the kernel; it needs data read and checkpoint
-write access. The private checkpoint repo defaults to `Katsugachi/parth-ckpt`.
 The trainer pins the data commit and run order, reads one shard at a time, and
 atomically saves the weights, optimizer, current step, and next data row after
 about 30 minutes and on graceful stop. Run the same command in the next
 session to continue. Each checkpoint run has one writer and must be resumed
 on the same backend; JAX and PyTorch checkpoint formats are not interchangeable.
-The default trainer time limit is 8h40m to leave room for the last upload before
-Kaggle's 9h limit. A hard kill can lose work since the last completed upload.
+The default 8h40m trainer time limit leaves room for final checkpointing before
+Kaggle's 9h limit. A hard kill can lose work since the last durable checkpoint.
 
 The warmup–stable–decay schedule warms up for 100 steps, then holds the peak
 learning rate indefinitely. Pass `--decay-steps N` to start cosine decay from the

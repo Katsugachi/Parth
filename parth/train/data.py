@@ -1,17 +1,26 @@
+import json
 from bisect import bisect_right
 from itertools import accumulate
 
 import numpy as np
 
-from parth.data.hub import RemoteRun
+from parth.data.manifest import parse_manifest
+from parth.data.shards import read_shard
 
 
 def resolve_runs(repo, names, revision):
+    from parth.data.hub import RemoteRun
+
     runs = []
     for name in names:
-        run = RemoteRun(repo, name, revision)
-        revision = run.revision
+        run = RemoteRun(repo, name, revision[name] if isinstance(revision, dict) else revision)
+        if not isinstance(revision, dict):
+            revision = run.revision
         runs.append(run)
+    return runs, revision, run_signature(runs)
+
+
+def run_signature(runs):
     first = runs[0].manifest
     signature = (first["sequence_length"], first["tokenizer"]["sha256"], first["tokenizer"]["vocab_size"])
     for run in runs:
@@ -19,7 +28,48 @@ def resolve_runs(repo, names, revision):
         if (manifest["sequence_length"], manifest["tokenizer"]["sha256"],
             manifest["tokenizer"]["vocab_size"]) != signature:
             raise ValueError("runs must use the same tokenizer and sequence length")
-    return runs, revision, signature
+    return signature
+
+
+class MountedRun:
+    def __init__(self, name, pieces):
+        if not pieces:
+            raise ValueError(f"no Kaggle dataset pieces mounted for {name}")
+        self.paths = {}
+        self.manifest = self.revision = None
+        for path in pieces:
+            manifest = parse_manifest(path)
+            mirror = manifest.pop("kaggle_mirror")
+            if self.manifest is None:
+                self.manifest, self.revision = manifest, mirror["revision"]
+            if manifest != self.manifest or mirror["revision"] != self.revision:
+                raise ValueError(f"inconsistent mounted manifests for {name}")
+            start, end = mirror["start"], mirror["end"]
+            if not 0 <= start < end <= len(manifest["shards"]):
+                raise ValueError(f"invalid Kaggle shard range for {name}")
+            for index in range(start, end):
+                if index in self.paths:
+                    raise ValueError(f"duplicate mounted shard {index} for {name}")
+                shard = path.parent / manifest["shards"][index]["file"]
+                if not shard.is_file():
+                    raise ValueError(f"missing mounted shard {shard}")
+                self.paths[index] = shard
+        if len(self.paths) != len(self.manifest["shards"]):
+            raise ValueError(f"incomplete Kaggle dataset for {name}")
+
+    def load_shard(self, index, directory):
+        return read_shard(self.paths[index], self.manifest["shards"][index], self.manifest["sequence_length"],
+                          self.manifest["tokenizer"]["vocab_size"])
+
+
+def resolve_mounted(root, names):
+    pieces = {name: [] for name in names}
+    for path in root.rglob("manifest.json"):
+        mirror = json.loads(path.read_text()).get("kaggle_mirror")
+        if mirror and mirror["run"] in pieces:
+            pieces[mirror["run"]].append(path)
+    runs = [MountedRun(name, pieces[name]) for name in names]
+    return runs, {name: run.revision for name, run in zip(names, runs)}, run_signature(runs)
 
 
 class Batches:

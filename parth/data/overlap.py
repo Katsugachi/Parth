@@ -2,7 +2,7 @@ from hashlib import blake2b
 
 import numpy as np
 
-from .hub import parse_manifest
+from .manifest import parse_manifest
 from .shards import DTYPE, read_shard
 
 

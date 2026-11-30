@@ -4,7 +4,7 @@ from pathlib import Path
 from huggingface_hub import CommitOperationAdd, HfApi, hf_hub_download
 from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError
 
-from parth.data.hub import run_prefix
+from parth.data.manifest import run_prefix
 from parth.data.shards import sha256_file
 
 
