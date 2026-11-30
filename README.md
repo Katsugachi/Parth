@@ -174,6 +174,23 @@ checkpoint (or add `--checkpoint-run NEW --resume-from OLD` to fork without
 changing the stable run). The decay start and length are saved with the
 optimizer, so a resumed session continues the same schedule.
 
+### Convert a pretraining checkpoint between CUDA and TPU
+
+```sh
+python -m parth.train.convert_checkpoint path/to/cuda/parth-checkpoint path/to/tpu/parth-checkpoint
+```
+
+Pass the local directory containing `latest.json` and its state file, and a
+new output directory. The same command converts in the opposite direction.
+It preserves FP32 weights, both AdamW moments and the optimizer step, data
+cursor, schedule, and data identity. CUDA loss scaling is saved for an
+immediate round trip; when converting a native TPU save, the CUDA scaler
+starts at its default. FP16 and BF16 training are not numerically identical.
+The trainer still requires the original global batch size when resuming:
+choose device and per-device batch counts whose product matches the converted
+checkpoint's `batch_rows`. This command does not publish or replace an
+existing checkpoint run.
+
 ## Post-training and manual chat
 
 Use the tokenizer from the base checkpoint's pinned data run. The SFT builder
