@@ -115,7 +115,8 @@ gradient scaling on two T4s, with FP32 weights and AdamW state.
 
 ### Kaggle: private mounts and automatic chaining
 
-On the VM, install `requirements-train.txt` and authenticate the Kaggle CLI.
+On the VM, install `requirements-train.txt`, `kaggle==2.2.5`, and
+`six==1.17.0` into the same Python environment, and authenticate the Kaggle CLI.
 Keep `HF_TOKEN` on the VM for downloading HF shards and archiving checkpoints;
 Kaggle jobs use neither credentials nor internet access.
 
@@ -141,9 +142,12 @@ output, archives it to the private `Katsugachi/parth-ckpt` repo, then pushes the
 next version with the prior output mounted via `kernel_sources`. The mounted
 checkpoint must match the expected step. The driver journals progress in its
 workspace and stops at the requested budget rounded down to a full batch.
-Restart the driver with the same arguments after a VM interruption; do not push
+Restart the driver with the same arguments after a VM interruption. It
+reconciles an interrupted submission against the latest Kaggle version; do not push
 another version to the same slug while it runs. A failed Kaggle session stops
 the chain; the last archived checkpoint is still available on HF.
+A fresh workspace requires a new `--checkpoint-run` name. To continue an
+existing run, keep its original workspace and journal.
 
 ### Direct HF streaming
 

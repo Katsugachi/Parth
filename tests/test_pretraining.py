@@ -16,7 +16,7 @@ from parth.train.local_checkpoint import DIRECTORY, LocalCheckpoints
 from parth.train.schedule import WSD
 from parth.train.session import Session, train
 from parth.train.throughput import Decoder
-from scripts.chain_kaggle_pretrain import run as run_chain
+from scripts.chain_kaggle_pretrain import archive, run as run_chain
 
 
 class SourceRun:
@@ -56,7 +56,7 @@ class PretrainingTest(unittest.TestCase):
         self.assertEqual(first.loaded, [1])
         self.assertEqual(second.loaded, [0])
         with self.assertRaisesRegex(ValueError, "outside"):
-            batches.training_batch(4, 1)
+            batches.training_batch(5, 1)
 
     def test_pilot_filter_matches_token_documents_crossing_shard_boundaries(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -109,6 +109,28 @@ class PretrainingTest(unittest.TestCase):
             self.assertEqual(calls["batch"], [[8, 9, 10], [10, 11, 12]])
             self.assertEqual(calls["lr"], session.schedule.lr(2))
             self.assertEqual((calls["meta"]["step"], calls["meta"]["row"]), (3, 6))
+
+    def test_train_includes_last_full_batch_without_an_extra_shard_row(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = SimpleNamespace(devices=2, batch_per_device=1, resume_from=None, deadline=float("inf"),
+                                   max_steps=2, checkpoint_seconds=1800, backend="cuda", log_every=20,
+                                   scratch=Path(directory), checkpoint_run="test")
+            run = SourceRun([[0, 1], [2, 3]], [[4, 5], [6, 7]])
+            run.manifest["tokenizer"] = {"special_tokens": {"<|eos|>": 15}}
+            source = Batches([run], None)
+            session = Session(Decoder(), WSD(), {"backend": "cuda"}, None, None)
+            rows, checkpoints = [], []
+
+            def step(batch, lr):
+                rows.extend(batch.tolist())
+                return 2.5
+
+            driver = SimpleNamespace(sync_flags=lambda stop, save: (stop, save), step=step,
+                                     save=lambda path: path.write_bytes(b"optimizer state"))
+            train(args, session, source,
+                  SimpleNamespace(save=lambda run, meta, path: checkpoints.append(meta)), driver)
+            self.assertEqual((checkpoints[-1]["step"], checkpoints[-1]["row"]), (2, 4))
+            self.assertEqual(rows, [[0, 1, 2], [2, 3, 4], [4, 5, 6], [6, 7, 15]])
 
     def test_checkpoint_metadata_and_state_share_one_parent_guarded_commit(self):
         with tempfile.TemporaryDirectory() as directory, patch("parth.train.checkpoint.HfApi") as api:
@@ -170,10 +192,75 @@ class PretrainingTest(unittest.TestCase):
                                    checkpoint_repo="owner/checkpoints", session_seconds=320, checkpoint_seconds=180,
                                    timeout=1200, batch_per_device=1, log_every=20, warmup_steps=40)
             with (patch("scripts.chain_kaggle_pretrain.push", side_effect=[2, 3]) as push,
+                  patch("scripts.chain_kaggle_pretrain.Checkpoints") as checkpoints,
+                  patch("scripts.chain_kaggle_pretrain.latest_kernel", side_effect=[
+                      (1, "COMPLETE", None), (2, "COMPLETE", None)]),
                   patch("scripts.chain_kaggle_pretrain.await_session"),
                   patch("scripts.chain_kaggle_pretrain.archive", side_effect=[1, 3]) as archive):
+                checkpoints.return_value.latest.return_value = None
                 run_chain(args)
                 run_chain(args)
             self.assertEqual([call.args[-1] for call in push.call_args_list], [None, 1])
             self.assertEqual([call.args[-1] for call in archive.call_args_list], [3, 3])
             self.assertEqual(json.loads((args.workspace / "chain.json").read_text())["completed_step"], 3)
+
+    def test_chain_recovers_kernel_accepted_before_vm_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = SimpleNamespace(workspace=Path(directory), backend="cuda", tokens=4096,
+                                   run=["pilot"], dataset_source=["owner/pilot"], checkpoint_run="validation",
+                                   checkpoint_repo="owner/checkpoints", session_seconds=320, checkpoint_seconds=180,
+                                   timeout=1200, batch_per_device=1, log_every=20, warmup_steps=40)
+            latest = (3, "COMPLETE", None)
+
+            def accept_then_interrupt(*args, submission_id):
+                nonlocal latest
+                latest = (4, "COMPLETE", submission_id)
+                raise KeyboardInterrupt
+
+            with (patch("scripts.chain_kaggle_pretrain.push", side_effect=accept_then_interrupt) as push,
+                  patch("scripts.chain_kaggle_pretrain.Checkpoints") as checkpoints,
+                  patch("scripts.chain_kaggle_pretrain.latest_kernel", side_effect=lambda kernel: latest),
+                  patch("scripts.chain_kaggle_pretrain.await_session"),
+                  patch("scripts.chain_kaggle_pretrain.archive", return_value=1) as archive):
+                checkpoints.return_value.latest.return_value = None
+                with self.assertRaises(KeyboardInterrupt):
+                    run_chain(args)
+                run_chain(args)
+            self.assertEqual(push.call_count, 1)
+            self.assertEqual(archive.call_args.args[0], "katsugachi/parth-t4-pretrain-pilot/4")
+
+    def test_chain_refuses_fresh_workspace_for_existing_checkpoint_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = SimpleNamespace(workspace=Path(directory), backend="cuda", tokens=12_288,
+                                   run=["pilot"], dataset_source=["owner/pilot"], checkpoint_run="validation",
+                                   checkpoint_repo="owner/checkpoints", session_seconds=320, checkpoint_seconds=180,
+                                   timeout=1200, batch_per_device=1, log_every=20, warmup_steps=40)
+            with (patch("scripts.chain_kaggle_pretrain.Checkpoints") as checkpoints,
+                  patch("scripts.chain_kaggle_pretrain.latest_kernel", return_value=(3, "COMPLETE", None)),
+                  patch("scripts.chain_kaggle_pretrain.push", return_value=4) as push,
+                  patch("scripts.chain_kaggle_pretrain.await_session"),
+                  patch("scripts.chain_kaggle_pretrain.archive", return_value=3)):
+                checkpoints.return_value.latest.return_value = {"step": 2}
+                with self.assertRaisesRegex(ValueError, "existing checkpoint run"):
+                    run_chain(args)
+                push.assert_not_called()
+
+    def test_archive_does_not_supersede_checkpoint_created_after_training_started(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = SimpleNamespace(workspace=Path(directory), backend="cuda", checkpoint_run="validation",
+                                   checkpoint_repo="owner/checkpoints")
+            state = args.workspace / "current.pt"
+            state.write_bytes(b"model and optimizer")
+
+            def download(command, **kwargs):
+                output = Path(command[command.index("-p") + 1])
+                LocalCheckpoints(output / DIRECTORY).save(
+                    "validation", {"backend": "cuda", "step": 3, "row": 6, "batch_rows": 2, "loss": 4}, state)
+
+            with (patch("scripts.chain_kaggle_pretrain.Checkpoints") as checkpoints,
+                  patch("scripts.chain_kaggle_pretrain.subprocess.run", side_effect=download)):
+                store = checkpoints.return_value
+                store.latest.return_value = {"step": 2, "sha256": "existing"}
+                with self.assertRaisesRegex(ValueError, "durable checkpoint conflicts"):
+                    archive("owner/kernel/4", args, previous=0, limit=3)
+                store.save.assert_not_called()

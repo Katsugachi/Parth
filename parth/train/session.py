@@ -32,7 +32,7 @@ def train(args, session, batches, checkpoints, driver):
     while True:
         now = monotonic()
         if leader:
-            stop = (now >= args.deadline or row + batch_rows >= batches.rows
+            stop = (now >= args.deadline or row + batch_rows > batches.rows
                     or session.schedule.finished(step)
                     or (args.max_steps is not None and step >= args.max_steps))
             save = bool(history) and step != last_saved and (stop or now - last_checkpoint >= args.checkpoint_seconds)
