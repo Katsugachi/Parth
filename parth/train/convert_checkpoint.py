@@ -111,6 +111,7 @@ def convert_checkpoint(source, destination):
     step = meta["step"]
     if step < 1 or meta["row"] != step * meta["batch_rows"]:
         raise ValueError("invalid checkpoint data cursor")
+    destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=destination.parent) as directory:
         output = Path(directory)
         if meta["backend"] == "cuda":

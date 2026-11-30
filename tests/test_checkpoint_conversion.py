@@ -77,3 +77,9 @@ class CheckpointConversionTest(unittest.TestCase):
             with np.load(native, allow_pickle=False) as before, np.load(tpu_roundtrip, allow_pickle=False) as after:
                 for key in before.files:
                     np.testing.assert_array_equal(before[key], after[key])
+
+            nested = root / "new" / "nested" / "parth-checkpoint"
+            convert_checkpoint(root / "cuda", nested)
+            nested_meta, nested_state = read_checkpoint(nested)
+            self.assertEqual(nested_meta["sha256"], tpu_meta["sha256"])
+            self.assertTrue(nested_state.is_file())
