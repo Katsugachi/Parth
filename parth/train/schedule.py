@@ -11,6 +11,10 @@ class WSD:
     unit_rows: int | None = None
 
     def __post_init__(self):
+        for field in ("warmup", "decay_start", "decay_steps"):
+            value = getattr(self, field)
+            if isinstance(value, float) and value.is_integer():
+                object.__setattr__(self, field, int(value))
         if not isfinite(self.peak) or self.peak <= 0 or type(self.warmup) is not int or self.warmup < 0:
             raise ValueError("invalid warmup or peak learning rate")
         if self.unit_rows is not None and (type(self.unit_rows) is not int or self.unit_rows < 1):
