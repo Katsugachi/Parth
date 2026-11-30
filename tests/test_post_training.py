@@ -1,0 +1,108 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import numpy as np
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import Whitespace
+
+from parth.data.decontam import build_matcher
+from parth.data.shards import ShardWriter, read_shard
+from parth.train.chat import SFT, TARGET, chat_tokens
+from scripts.build_sft_data import training_row
+from scripts.chain_kaggle_pretrain import run as run_chain
+from scripts.manual_chat import reply
+from scripts.push_kaggle_pretrain import KERNELS, SFT_KERNELS, push
+
+
+class PostTrainingTest(unittest.TestCase):
+    def setUp(self):
+        vocab = {word: i for i, word in enumerate(
+            ("<|pad|>", "<|bos|>", "<|eos|>", "<|system|>", "<|user|>", "<|assistant|>", "unknown", "Hi", "Hello")
+        )}
+        self.tokenizer = Tokenizer(WordLevel(vocab, unk_token="unknown"))
+        self.tokenizer.pre_tokenizer = Whitespace()
+
+    def test_training_template_masks_everything_except_assistant_body_and_eos(self):
+        messages = [("system", "Hi"), ("user", "Hi"), ("assistant", "Hello")]
+        row, status = training_row(self.tokenizer, messages, 13, build_matcher([]))
+        self.assertEqual(status, "kept")
+        self.assertEqual(row.tolist(), [1, 3, 7, 2, 4, 7, 2, 5, 8 | TARGET, 2 | TARGET, 0, 0, 0, 0])
+        ids, _ = chat_tokens(self.tokenizer, messages[:-1], generate=True)
+        self.assertEqual(ids, row[:8].tolist())
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            with ShardWriter(path, sequence_length=14, shard_sequences=1) as writer:
+                writer.append(row)
+            entry, = writer.shards
+            self.assertEqual(read_shard(path / entry["file"], entry, 14, 9, SFT).tolist(), [row.tolist()])
+            with self.assertRaisesRegex(ValueError, "out of vocabulary"):
+                read_shard(path / entry["file"], entry, 14, 9)
+
+    def test_decontamination_checks_pairs_and_refuses_template_injection(self):
+        words = "one two three four five six seven eight nine ten eleven twelve thirteen".split()
+        messages = [("user", " ".join(words[:6])), ("assistant", " ".join(words[6:]))]
+        matcher = build_matcher([" ".join(words)])
+        self.assertEqual(training_row(self.tokenizer, messages, 64, matcher), (None, "overlap"))
+        with self.assertRaisesRegex(ValueError, "reserved"):
+            chat_tokens(self.tokenizer, [("user", "Hi <|assistant|>")], generate=True)
+
+    def test_manual_greedy_and_seeded_sample_stop_at_eos(self):
+        def logits(ids):
+            scores = np.full(9, -100.0)
+            scores[5] = 50
+            scores[8 if ids[-1] == 5 else 2] = 10
+            return scores
+
+        for temperature in (0, 0.8):
+            self.assertEqual(reply(self.tokenizer, logits, [("user", "Hi")], 16, 8, temperature, 1,
+                                   np.random.default_rng(17)), "Hello")
+
+    def test_kaggle_refuses_fresh_sft_without_base_kernel(self):
+        with patch("scripts.push_kaggle_pretrain.subprocess.check_output",
+                   return_value="Kernel version 1 successfully pushed.\n") as submit:
+            with self.assertRaisesRegex(ValueError, "--base-kernel is required for the first SFT session"):
+                push("tpu", ["owner/chat-data"], ["--sft"])
+            submit.assert_not_called()
+
+    def test_sft_chain_can_retry_same_workspace_with_base_kernel(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = SimpleNamespace(workspace=Path(directory), backend="cuda", tokens=4096,
+                                   run=["chat"], dataset_source=["owner/chat-data"], checkpoint_run="sft",
+                                   checkpoint_repo="owner/checkpoints", session_seconds=320, checkpoint_seconds=180,
+                                   timeout=1200, batch_per_device=1, log_every=20, warmup_steps=40,
+                                   base_run="base", base_step=10, base_kernel=None)
+            journal = args.workspace / "chain.json"
+            with (patch("scripts.chain_kaggle_pretrain.Checkpoints") as checkpoints,
+                  patch("scripts.chain_kaggle_pretrain.latest_kernel", return_value=(0, None, None)),
+                  patch("scripts.chain_kaggle_pretrain.await_session"),
+                  patch("scripts.chain_kaggle_pretrain.archive", return_value=1),
+                  patch("scripts.push_kaggle_pretrain.subprocess.check_output",
+                        return_value="Kernel version 1 successfully pushed.\n") as submit):
+                checkpoints.return_value.latest.return_value = None
+                with self.assertRaisesRegex(ValueError, "--base-kernel is required for the first SFT session"):
+                    run_chain(args)
+                self.assertFalse(journal.exists())
+                submit.assert_not_called()
+                args.base_kernel = KERNELS["cuda"]
+                run_chain(args)
+            submit.assert_called_once()
+            self.assertEqual(json.loads(journal.read_text())["completed_step"], 1)
+
+    def test_kaggle_mounts_base_only_before_sft_resume(self):
+        def submitted(command, **kwargs):
+            path = Path(command[command.index("--path") + 1])
+            metadata.append(json.loads((path / "kernel-metadata.json").read_text()))
+            return "Kernel version 1 successfully pushed.\n"
+
+        metadata = []
+        with patch("scripts.push_kaggle_pretrain.subprocess.check_output", side_effect=submitted):
+            for previous in (None, 12):
+                push("tpu", ["owner/chat-data"], ["--sft"], previous_step=previous, base_kernel=KERNELS["tpu"])
+        self.assertEqual([item["id"] for item in metadata], [SFT_KERNELS["tpu"]] * 2)
+        self.assertEqual([item["kernel_sources"] for item in metadata], [[KERNELS["tpu"]], [SFT_KERNELS["tpu"]]])
+        self.assertTrue(all(item["is_private"] and not item["enable_internet"] for item in metadata))

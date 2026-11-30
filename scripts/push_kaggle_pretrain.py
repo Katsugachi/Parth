@@ -10,11 +10,15 @@ import zipfile
 from pathlib import Path
 
 KERNELS = {"cuda": "katsugachi/parth-t4-pretrain-pilot", "tpu": "katsugachi/parth-pretrain-tpu"}
+SFT_KERNELS = {"cuda": "katsugachi/parth-sft-t4", "tpu": "katsugachi/parth-sft-tpu"}
 SUBMISSION_PREFIX = "# parth-submission: "
 
 
-def push(backend, datasets, trainer_args, timeout=32400, previous_step=None, *, submission_id=None):
-    kernel = KERNELS[backend]
+def push(backend, datasets, trainer_args, timeout=32400, previous_step=None, *, submission_id=None, base_kernel=None):
+    sft = "--sft" in trainer_args
+    if sft and previous_step is None and not base_kernel:
+        raise ValueError("--base-kernel is required for the first SFT session")
+    kernel = (SFT_KERNELS if sft else KERNELS)[backend]
     root = Path(__file__).resolve().parents[1]
     bundle = io.BytesIO()
     with zipfile.ZipFile(bundle, "w", compression=zipfile.ZIP_DEFLATED) as archive:
@@ -46,7 +50,7 @@ with tempfile.TemporaryDirectory(prefix='parth-code-') as root:
         "code_file": "train_kernel.py", "language": "python", "kernel_type": "script",
         "is_private": True, "enable_gpu": backend == "cuda", "enable_tpu": backend == "tpu",
         "enable_internet": False, "dataset_sources": datasets, "competition_sources": [],
-        "kernel_sources": [kernel] if previous_step is not None else [],
+        "kernel_sources": [kernel] if previous_step is not None else ([base_kernel] if base_kernel else []),
     }
     accelerator = "TpuV5E8" if backend == "tpu" else "NvidiaTeslaT4"
     with tempfile.TemporaryDirectory(prefix="parth-kaggle-train-") as path:
@@ -66,13 +70,20 @@ def main():
     parser = argparse.ArgumentParser(description="Submit a secret-free Parth training kernel.")
     parser.add_argument("--dataset-source", action="append", required=True)
     parser.add_argument("--previous-step", type=int)
+    parser.add_argument("--base-kernel", help="Mount this completed kernel for the first SFT session")
     parser.add_argument("--timeout", type=int, default=32400)
     parser.add_argument("backend", choices=KERNELS)
     parser.add_argument("trainer_args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if not 1 <= args.timeout <= 32400 or (args.previous_step is not None and args.previous_step < 1):
         parser.error("invalid timeout or previous step")
-    push(args.backend, args.dataset_source, args.trainer_args, args.timeout, args.previous_step)
+    if args.base_kernel and ("--sft" not in args.trainer_args or args.previous_step is not None):
+        parser.error("--base-kernel is only for the initial SFT session")
+    try:
+        push(args.backend, args.dataset_source, args.trainer_args, args.timeout, args.previous_step,
+             base_kernel=args.base_kernel)
+    except ValueError as error:
+        parser.error(str(error))
 
 
 if __name__ == "__main__":

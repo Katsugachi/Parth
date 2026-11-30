@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
 
+from .chat import SFT
 from .data import resolve_mounted, resolve_runs
 from .schedule import WSD
 from .session import Session
@@ -16,7 +17,7 @@ from .throughput import Decoder
 
 
 def prepare(args, checkpoints):
-    model = Decoder()
+    model = Decoder(width=32, layers=1, heads=4, intermediate=64, length=256) if args.cpu_smoke else Decoder()
     meta = checkpoints.latest(args.checkpoint_run)
     if meta is not None:
         args.resume_from = None
@@ -31,7 +32,9 @@ def prepare(args, checkpoints):
         runs, revision, (length, tokenizer, vocab) = resolve_mounted(args.mounted_data, args.run)
     else:
         runs, revision, (length, tokenizer, vocab) = resolve_runs(args.dataset, args.run, revision)
-    if (length, vocab) != (model.length, model.vocab):
+    if runs[0].manifest.get("objective") != (SFT if args.sft else None):
+        raise ValueError("SFT training requires SFT shards; pretraining requires pretraining shards")
+    if (length, vocab) != (model.length + args.sft, model.vocab):
         raise ValueError("token shards do not match model length and vocabulary")
     args.seed = args.seed if args.seed is not None else (meta["seed"] if meta else 17)
     identity = {
@@ -39,6 +42,25 @@ def prepare(args, checkpoints):
         "batch_rows": args.devices * args.batch_per_device,
         "data": {"repo": args.dataset, "runs": args.run, "revision": revision, "tokenizer": tokenizer},
     }
+    base = None
+    if args.sft:
+        if meta:
+            base_identity = meta["base"]
+            if args.base_run and (base_identity["run"], base_identity["step"]) != (args.base_run, args.base_step):
+                raise ValueError("base checkpoint differs from the saved SFT run")
+        else:
+            from .local_checkpoint import LocalCheckpoints
+
+            store = (LocalCheckpoints(args.local_checkpoints, args.mounted_data, args.base_step)
+                     if args.mounted_data else checkpoints)
+            parent = store.latest(args.base_run)
+            if (not parent or parent["step"] != args.base_step or parent["backend"] != args.backend
+                    or parent["model"] != asdict(model) or parent["data"]["tokenizer"] != tokenizer
+                    or "base" in parent):
+                raise ValueError("expected the pinned base checkpoint with matching model, backend and tokenizer")
+            base = store.download(parent, args.scratch)
+            base_identity = {"run": args.base_run, "step": args.base_step, "sha256": parent["sha256"]}
+        identity.update(objective=SFT, base=base_identity)
     if meta:
         if any(meta[key] != value for key, value in identity.items()):
             raise ValueError("backend, model, batch size, seed or data differs from the saved run")
@@ -49,7 +71,7 @@ def prepare(args, checkpoints):
                 or (args.warmup_steps is not None and args.warmup_steps != schedule.warmup)):
             raise ValueError("cannot change peak LR or warmup when resuming")
     else:
-        schedule = WSD(peak=args.peak_lr if args.peak_lr is not None else 3e-4,
+        schedule = WSD(peak=args.peak_lr if args.peak_lr is not None else (2e-5 if args.sft else 3e-4),
                        warmup=args.warmup_steps if args.warmup_steps is not None else 100)
     if args.decay_steps is not None:
         if schedule.decay_start is None:
@@ -58,7 +80,7 @@ def prepare(args, checkpoints):
             raise ValueError("cannot change the length of an active decay")
     print(f"DATA revision={revision} runs={','.join(args.run)}", flush=True)
     state = checkpoints.download(meta, args.scratch) if meta else None
-    return Session(model, schedule, identity, meta, state), runs
+    return Session(model, schedule, identity, meta, state, base), runs
 
 
 def run_cuda(args, session, runs, checkpoints):
@@ -90,6 +112,10 @@ def main(argv=None):
     parser.add_argument("--local-checkpoints", type=Path, help="Write checkpoints to this local directory")
     parser.add_argument("--kaggle-resume-step", type=int, help="Require this checkpoint step in the Kaggle inputs")
     parser.add_argument("--resume-from", help="Initialize a new checkpoint run from another run's latest step")
+    parser.add_argument("--sft", action="store_true", help="Train only on assistant targets")
+    parser.add_argument("--base-run", help="Pretraining checkpoint run to initialize SFT weights")
+    parser.add_argument("--base-step", type=int, help="Required step of the SFT base checkpoint")
+    parser.add_argument("--cpu-smoke", action="store_true", help="Use the tiny JAX CPU validation model only")
     parser.add_argument("--devices", type=int, help="Required local device count (TPU: 8, CUDA: 2)")
     parser.add_argument("--batch-per-device", type=int, default=1)
     parser.add_argument("--seed", type=int)
@@ -103,7 +129,7 @@ def main(argv=None):
     parser.add_argument("--scratch", type=Path, help="Parent directory for disposable shards and checkpoint files")
     args = parser.parse_args(argv)
     if args.devices is None:
-        args.devices = 8 if args.backend == "tpu" else 2
+        args.devices = 1 if args.cpu_smoke else (8 if args.backend == "tpu" else 2)
     if (min(args.devices, args.batch_per_device, args.log_every) < 1
             or any(not math.isfinite(x) or x <= 0 for x in (args.checkpoint_seconds, args.max_seconds))
             or any(x is not None and x < 1 for x in (args.max_steps, args.decay_steps))):
@@ -116,6 +142,13 @@ def main(argv=None):
         parser.error("--kaggle-resume-step requires Kaggle inputs")
     if args.mounted_data and (args.resume_from or args.data_revision):
         parser.error("Kaggle mounts pin their own data and checkpoint revisions")
+    if args.sft and (not args.base_run or not args.base_step or args.base_step < 1
+                     or args.resume_from or args.base_run == args.checkpoint_run):
+        parser.error("SFT requires a distinct --base-run with a positive --base-step")
+    if not args.sft and (args.base_run or args.base_step is not None):
+        parser.error("--base-run and --base-step require --sft")
+    if args.cpu_smoke and (args.backend != "tpu" or not args.mounted_data):
+        parser.error("--cpu-smoke requires JAX and local mounted test data")
     args.deadline = start + args.max_seconds
     with TemporaryDirectory(prefix="parth-train-", dir=args.scratch) as scratch:
         args.scratch = Path(scratch)

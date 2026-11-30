@@ -174,6 +174,62 @@ checkpoint (or add `--checkpoint-run NEW --resume-from OLD` to fork without
 changing the stable run). The decay start and length are saved with the
 optimizer, so a resumed session continues the same schedule.
 
+## Post-training and manual chat
+
+Use the tokenizer from the base checkpoint's pinned data run. The SFT builder
+interleaves the training splits of
+[smol-smoltalk](https://huggingface.co/datasets/HuggingFaceTB/smol-smoltalk)
+(Apache-2.0) and [GSM8K](https://huggingface.co/datasets/openai/gsm8k) (MIT,
+math word problems with short worked solutions). It records file revisions,
+licenses, rejection counts, and the same 13-word ARC, HellaSwag, PIQA and
+ArithMark index used by pretraining. Overlong conversations are dropped rather
+than losing their answers. The template uses Parth's existing BOS, role, EOS
+and padding IDs; only assistant text and its EOS contribute to loss.
+
+```sh
+python -m pip install -r requirements-data.txt
+python -m scripts.build_sft_data --tokenizer runs/pilot-1b/tokenizer.json --output runs/sft-v1
+python -m parth.data.pipeline publish --output runs/sft-v1 \
+  --repo Katsugachi/parth-pretrain-tokens --run sft-v1
+python -m scripts.mirror_kaggle_data --workspace runs/kaggle-mirror \
+  --run sft-v1 --revision HF_UPLOAD_REVISION
+```
+
+For a Kaggle SFT chain, substitute the base step, mirror slug(s), and a token
+budget that fits the available full batches (2,048 input positions per row;
+this is not a count of supervised tokens). The first session mounts the
+completed pretraining kernel's output and starts with its weights but a fresh
+optimizer, schedule, and data cursor. The base checkpoint must match the
+backend and tokenizer. Subsequent sessions mount the previous **SFT** checkpoint
+and restore its state. The fixed, private SFT slugs are
+`katsugachi/parth-sft-tpu` and `katsugachi/parth-sft-t4`; they do not replace
+pretraining kernels. Use `cuda` and the corresponding completed base kernel for
+T4 training. No credentials are used inside kernels.
+
+```sh
+python -m scripts.chain_kaggle_pretrain tpu --workspace runs/sft-tpu \
+  --run sft-v1 --dataset-source katsugachi/parth-sft-v1-00 \
+  --checkpoint-run sft-v1-tpu --base-run main-30b-tpu --base-step BASE_STEP \
+  --base-kernel katsugachi/parth-pretrain-tpu --tokens TOKEN_BUDGET
+```
+
+For direct HF training, run `python -m parth.train.pretrain tpu --sft --run sft-v1
+--checkpoint-run sft-v1-tpu --base-run main-30b-tpu --base-step BASE_STEP`
+with the usual authenticated HF environment, or use `cuda` on T4. The default
+SFT peak learning rate is 2e-5. Avoid changing options mid-chain; keep the
+workspace journal.
+
+```sh
+python -m scripts.manual_chat --tokenizer runs/sft-v1/tokenizer.json \
+  --run sft-v1-tpu --prompts
+```
+
+The fixed fluency suite prints one JSON line per prompt with greedy and seeded
+top-k sampled answers. Omit `--prompts` for interactive chat (`/reset`,
+`/quit`); set `--temperature 0` for greedy interaction. Use `--checkpoint
+PATH/TO/parth-checkpoint` instead of `--run` for a local checkpoint. Run with
+JAX for TPU-format checkpoints or PyTorch for CUDA-format checkpoints.
+
 ## Training throughput
 
 The benchmark trains a 138.4M-parameter Llama-style decoder (32,768-token

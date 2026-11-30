@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from scripts.push_kaggle_pretrain import KERNELS, SUBMISSION_PREFIX, push
+from scripts.push_kaggle_pretrain import KERNELS, SFT_KERNELS, SUBMISSION_PREFIX, push
 
 from parth.data.shards import sha256_file
 from parth.train.checkpoint import Checkpoints
@@ -30,6 +30,15 @@ def latest_kernel(kernel):
         except HTTPError as error:
             if error.response.status_code == 404:
                 return 0, None, None
+            if error.response.status_code == 403 and kernel in SFT_KERNELS.values():
+                existing = subprocess.check_output(
+                    ["kaggle", "kernels", "list", "--mine", "--search", request.kernel_slug, "--format", "json"],
+                    text=True,
+                ).strip()
+                if existing == "Not found" or (
+                    existing and not any(row["ref"] == kernel for row in json.loads(existing))
+                ):
+                    return 0, None, None
             raise
     version = result.metadata.current_version_number
     status = api.kernels_status(f"{kernel}/{version}").status.name
@@ -78,14 +87,18 @@ def archive(ref, args, previous, limit):
 
 
 def run(args):
+    sft = bool(getattr(args, "base_run", None))
+    if sft and not getattr(args, "base_kernel", None):
+        raise ValueError("--base-kernel is required for the first SFT session")
     args.workspace.mkdir(parents=True, exist_ok=True)
     journal = args.workspace / "chain.json"
-    kernel = KERNELS[args.backend]
+    kernel = (SFT_KERNELS if sft else KERNELS)[args.backend]
     step_tokens = Decoder().length * args.batch_per_device * (2 if args.backend == "cuda" else 8)
     limit = args.tokens // step_tokens
     if limit < 1:
         raise ValueError("token budget must fit at least one global batch")
-    configuration = {key: value for key, value in vars(args).items() if key != "workspace"}
+    configuration = {key: value for key, value in vars(args).items() if key != "workspace"
+                     and not (key in {"base_run", "base_step", "base_kernel", "peak_lr"} and value is None)}
     progress = {"configuration": configuration, "completed_step": 0, "pending_version": None}
     if journal.exists():
         progress = json.loads(journal.read_text())
@@ -141,8 +154,14 @@ def push_next(args, limit, previous, submission_id):
                  "--log-every", str(args.log_every), "--warmup-steps", str(args.warmup_steps)]
     for name in args.run:
         arguments += ["--run", name]
-    return push(args.backend, args.dataset_source, arguments, args.timeout, previous or None,
-                submission_id=submission_id)
+    options = {"submission_id": submission_id}
+    if getattr(args, "base_run", None):
+        arguments += ["--sft", "--base-run", args.base_run, "--base-step", str(args.base_step)]
+        if args.base_kernel:
+            options["base_kernel"] = args.base_kernel
+    if getattr(args, "peak_lr", None) is not None:
+        arguments += ["--peak-lr", str(args.peak_lr)]
+    return push(args.backend, args.dataset_source, arguments, args.timeout, previous or None, **options)
 
 
 def main():
@@ -160,11 +179,19 @@ def main():
     parser.add_argument("--batch-per-device", type=int, default=1)
     parser.add_argument("--log-every", type=int, default=20)
     parser.add_argument("--warmup-steps", type=int, default=100)
+    parser.add_argument("--base-run", help="Start a separate SFT chain from this pretraining checkpoint run")
+    parser.add_argument("--base-step", type=int)
+    parser.add_argument("--base-kernel", help="Completed kernel that provides the initial SFT base checkpoint")
+    parser.add_argument("--peak-lr", type=float)
     args = parser.parse_args()
     if (not 0 < args.session_seconds < args.timeout <= 32_400
             or min(args.checkpoint_seconds, args.batch_per_device, args.log_every) < 1
             or args.warmup_steps < 0):
         parser.error("invalid session limits, batch size or warmup")
+    if bool(args.base_run) != (args.base_step is not None) or (args.base_step is not None and args.base_step < 1):
+        parser.error("SFT needs both --base-run and positive --base-step")
+    if args.base_kernel and not args.base_run:
+        parser.error("--base-kernel requires --base-run")
     run(args)
 
 

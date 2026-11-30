@@ -44,7 +44,7 @@ def mirror(run, revision, root, owner, source=None):
                 remote.load_tokenizer()
             for entry in manifest["shards"][offset:end]:
                 read_shard(stage / entry["file"], entry, manifest["sequence_length"],
-                           manifest["tokenizer"]["vocab_size"])
+                           manifest["tokenizer"]["vocab_size"], manifest.get("objective"))
             (stage / "dataset-metadata.json").write_text(json.dumps({
                 "id": slug, "title": "Parth " + slug.split("/")[1][6:].replace("-", " ").title(),
                 "licenses": [{"name": "other"}],
@@ -67,12 +67,21 @@ def mirror(run, revision, root, owner, source=None):
 
 def main():
     parser = argparse.ArgumentParser(description="Mirror pinned Parth token runs as private Kaggle datasets.")
-    parser.add_argument("--pilot", type=Path, required=True)
+    parser.add_argument("--pilot", type=Path)
+    parser.add_argument("--run")
+    parser.add_argument("--revision")
     parser.add_argument("--parts", type=Path)
     parser.add_argument("--workspace", type=Path, required=True)
     parser.add_argument("--owner", default="katsugachi")
     args = parser.parse_args()
     args.workspace.mkdir(parents=True, exist_ok=True)
+    if args.run:
+        if not args.revision or args.pilot or args.parts:
+            parser.error("--run needs a pinned --revision and cannot be combined with --pilot or --parts")
+        mirror(args.run, args.revision, args.workspace, args.owner)
+        return
+    if not args.pilot or args.revision:
+        parser.error("provide --pilot or --run with --revision")
     mirror("pilot-1b", PILOT_REVISION, args.workspace, args.owner, args.pilot)
     if args.parts:
         for part in range(6):

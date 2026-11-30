@@ -2,11 +2,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from .chat import SFT, TARGET
 from .data import Batches
 from .session import train
 
 
-def decoder_functions(model):
+def decoder_functions(model, sft=False):
     dtype = jnp.bfloat16
     h, f, d = model.width, model.intermediate, model.width // model.heads
     angles = jnp.arange(model.length)[:, None] / 10000 ** (jnp.arange(0, d, 2) / d)
@@ -22,20 +23,31 @@ def decoder_functions(model):
         return (x * jax.lax.rsqrt(jnp.mean(x * x, axis=-1, keepdims=True) + 1e-5)
                 * weight).astype(dtype)
 
-    def loss_fn(params, data):
+    def forward(params, ids, position=None):
         emb, blocks, final_norm = params
-        x = emb[data[:, :-1]].astype(dtype)
+        x = emb[ids].astype(dtype)
         for qkv, out, gate_up, down, attn_norm, ffn_norm in blocks:
             q, k, v = jnp.split(norm(x, attn_norm) @ qkv.astype(dtype), 3, axis=-1)
-            heads = (data.shape[0], model.length, model.heads, d)
+            heads = (*ids.shape, model.heads, d)
             a = jax.nn.dot_product_attention(rotary(q.reshape(heads)), rotary(k.reshape(heads)),
                                             v.reshape(heads), is_causal=True)
             x = x + a.reshape(x.shape) @ out.astype(dtype)
             gate, up = jnp.split(norm(x, ffn_norm) @ gate_up.astype(dtype), 2, axis=-1)
             x = x + (jax.nn.silu(gate) * up) @ down.astype(dtype)
-        logits = (norm(x, final_norm) @ emb.astype(dtype).T).astype(jnp.float32)
-        target = jnp.take_along_axis(logits, data[:, 1:, None], axis=-1)[..., 0]
-        return jnp.mean(jax.nn.logsumexp(logits, axis=-1) - target)
+        if position is not None:
+            x = x[:, position]
+        return (norm(x, final_norm) @ emb.astype(dtype).T).astype(jnp.float32)
+
+    def loss_fn(params, data):
+        targets = data[:, 1:]
+        ids = data & (TARGET - 1) if sft else data
+        logits = forward(params, ids[:, :-1])
+        target = jnp.take_along_axis(logits, ids[:, 1:, None], axis=-1)[..., 0]
+        losses = jax.nn.logsumexp(logits, axis=-1) - target
+        if not sft:
+            return jnp.mean(losses)
+        mask = targets >= TARGET
+        return jnp.sum(jnp.where(mask, losses, 0)) / jax.lax.pmean(jnp.sum(mask), "replica")
 
     def init(key):
         keys = iter(jax.random.split(key, 1 + model.layers * 4))
@@ -66,27 +78,36 @@ def decoder_functions(model):
         )
         return (params, first, second, count), jax.lax.pmean(loss, "replica")
 
-    return init, update
+    return init, update, forward
+
+
+def read_state(path, init, key):
+    leaves, tree = jax.tree.flatten(jax.eval_shape(init, key))
+    with np.load(path, allow_pickle=False) as archive:
+        arrays = [archive[f"arr_{i}"] for i in range(len(leaves))]
+    if any(a.shape != leaf.shape or a.dtype != leaf.dtype for a, leaf in zip(arrays, leaves)):
+        raise ValueError("TPU checkpoint does not match the optimizer tree")
+    return tree.unflatten(arrays)
 
 
 class TpuDriver:
     def __init__(self, args, session, devices):
         self.devices = len(devices)
         self.batch = args.batch_per_device
-        init, update = decoder_functions(session.model)
+        init, update, _ = decoder_functions(session.model, session.identity.get("objective") == SFT)
         replica = {"axis_name": "replica", "devices": devices}
         key = jax.random.key(args.seed)
-        if session.state is None:
+        if session.state is None and session.base is None:
             self.state = jax.pmap(init, **replica)(jnp.broadcast_to(key, (self.devices,)))
         else:
-            leaves, tree = jax.tree.flatten(jax.eval_shape(init, key))
-            with np.load(session.state, allow_pickle=False) as archive:
-                arrays = [archive[f"arr_{i}"] for i in range(len(leaves))]
-            if any(a.shape != leaf.shape or a.dtype != leaf.dtype for a, leaf in zip(arrays, leaves)):
-                raise ValueError("TPU checkpoint does not match the optimizer tree")
-            if arrays[-1].item() != session.initial["step"]:
+            state = read_state(session.state or session.base, init, key)
+            if session.state is not None and state[-1].item() != session.initial["step"]:
                 raise ValueError("TPU optimizer step does not match checkpoint metadata")
-            replicated = tree.unflatten([np.broadcast_to(a, (self.devices, *a.shape)) for a in arrays])
+            if session.base is not None:
+                params = state[0]
+                zeros = jax.tree.map(np.zeros_like, params)
+                state = params, zeros, zeros, np.int32(0)
+            replicated = jax.tree.map(lambda a: np.broadcast_to(a, (self.devices, *a.shape)), state)
             self.state = jax.pmap(lambda state: state, **replica)(replicated)
         self.update = jax.pmap(update, in_axes=(0, 0, None), donate_argnums=(0,), **replica)
         jax.block_until_ready(self.state)
@@ -106,6 +127,7 @@ class TpuDriver:
 def run_tpu(args, session, runs, checkpoints):
     devices = jax.local_devices()
     print(f"JAX {jax.__version__}; jax.devices()={jax.devices()}", flush=True)
-    if len(devices) != args.devices or any(device.platform != "tpu" for device in devices):
-        raise RuntimeError(f"expected {args.devices} local TPU devices, found {devices}")
+    platform = "cpu" if args.cpu_smoke else "tpu"
+    if len(devices) != args.devices or any(device.platform != platform for device in devices):
+        raise RuntimeError(f"expected {args.devices} local {platform} devices, found {devices}")
     train(args, session, Batches(runs, args.scratch), checkpoints, TpuDriver(args, session, devices))

@@ -2,6 +2,8 @@ import hashlib
 
 import numpy as np
 
+from parth.train.chat import SFT, TARGET
+
 DTYPE = np.dtype("<u2")
 
 
@@ -59,13 +61,17 @@ class ShardWriter:
         self.current = 0
 
 
-def read_shard(path, entry, sequence_length, vocab_size):
+def read_shard(path, entry, sequence_length, vocab_size, objective=None):
     if (entry["tokens"] != entry["sequences"] * sequence_length
             or entry["bytes"] != entry["tokens"] * DTYPE.itemsize
             or path.stat().st_size != entry["bytes"]
             or sha256_file(path) != entry["sha256"]):
         raise ValueError(f"invalid shard size, shape or checksum: {path.name}")
     ids = np.fromfile(path, dtype=DTYPE).reshape(-1, sequence_length)
-    if not ids.size or ids.max() >= vocab_size:
+    tokens = ids & (TARGET - 1) if objective == SFT else ids
+    if not ids.size or tokens.max() >= vocab_size:
         raise ValueError(f"empty shard or token ID out of vocabulary: {path.name}")
+    if objective == SFT and (vocab_size > TARGET or np.any(ids[:, 0] >= TARGET)
+                             or not np.all(np.any(ids[:, 1:] >= TARGET, axis=1))):
+        raise ValueError(f"invalid assistant target mask: {path.name}")
     return ids

@@ -7,6 +7,8 @@ import numpy as np
 from parth.data.manifest import parse_manifest
 from parth.data.shards import read_shard
 
+from .chat import SFT
+
 
 def resolve_runs(repo, names, revision):
     from parth.data.hub import RemoteRun
@@ -26,8 +28,8 @@ def run_signature(runs):
     for run in runs:
         manifest = run.manifest
         if (manifest["sequence_length"], manifest["tokenizer"]["sha256"],
-            manifest["tokenizer"]["vocab_size"]) != signature:
-            raise ValueError("runs must use the same tokenizer and sequence length")
+            manifest["tokenizer"]["vocab_size"]) != signature or manifest.get("objective") != first.get("objective"):
+            raise ValueError("runs must use the same tokenizer, sequence length and objective")
     return signature
 
 
@@ -59,7 +61,7 @@ class MountedRun:
 
     def load_shard(self, index, directory):
         return read_shard(self.paths[index], self.manifest["shards"][index], self.manifest["sequence_length"],
-                          self.manifest["tokenizer"]["vocab_size"])
+                          self.manifest["tokenizer"]["vocab_size"], self.manifest.get("objective"))
 
 
 def resolve_mounted(root, names):
@@ -75,6 +77,7 @@ def resolve_mounted(root, names):
 class Batches:
     def __init__(self, runs, directory):
         self.directory = directory
+        self.objective = runs[0].manifest.get("objective")
         self.table = [(run, index, entry["sequences"]) for run in runs
                       for index, entry in enumerate(run.manifest["shards"])]
         self.ends = list(accumulate(rows for _, _, rows in self.table))
@@ -101,6 +104,8 @@ class Batches:
         return np.concatenate(pieces, axis=0) if len(pieces) > 1 else pieces[0]
 
     def training_batch(self, row, count):
+        if self.objective == SFT:
+            return self.batch(row, count)
         lookahead = row + count < self.rows
         data = self.batch(row, count + lookahead)
         next_tokens = data[1:, :1]

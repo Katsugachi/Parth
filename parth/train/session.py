@@ -15,6 +15,7 @@ class Session:
     identity: dict
     initial: dict | None
     state: Path | None
+    base: Path | None = None
 
 
 def train(args, session, batches, checkpoints, driver):

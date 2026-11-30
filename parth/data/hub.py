@@ -26,7 +26,8 @@ def publish(output, repo, run):
     validate_tokenizer(output / manifest["tokenizer"]["file"], manifest["tokenizer"])
     files = ["manifest.json", manifest["tokenizer"]["file"]]
     for entry in manifest["shards"]:
-        read_shard(output / entry["file"], entry, manifest["sequence_length"], manifest["tokenizer"]["vocab_size"])
+        read_shard(output / entry["file"], entry, manifest["sequence_length"],
+                   manifest["tokenizer"]["vocab_size"], manifest.get("objective"))
         files.append(entry["file"])
 
     api = HfApi(token=True)
@@ -73,7 +74,7 @@ class RemoteRun:
         file = self.download(entry["file"], directory=directory)
         try:
             return read_shard(file, entry, self.manifest["sequence_length"],
-                              self.manifest["tokenizer"]["vocab_size"])
+                              self.manifest["tokenizer"]["vocab_size"], self.manifest.get("objective"))
         finally:
             file.unlink()
 
