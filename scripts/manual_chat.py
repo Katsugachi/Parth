@@ -1,0 +1,157 @@
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+
+from parth.data.hub import validate_tokenizer
+from parth.data.shards import sha256_file
+from parth.train.chat import chat_tokens, special_ids
+from parth.train.checkpoint import Checkpoints
+from parth.train.local_checkpoint import read_checkpoint
+from parth.train.throughput import Decoder
+
+PROMPTS = (
+    "Say hello, introduce yourself, and ask me one friendly question.",
+    "Explain rain to an eight-year-old in two sentences.",
+    "Write a polite message asking to move an appointment from Tuesday to Friday.",
+    "I have 14 apples and give away 6. How many are left? Explain briefly.",
+    "Tell me one thing you know about octopuses. Keep it short.",
+    "I forgot what I was going to ask. What could I do to remember?",
+)
+
+
+def load_model(model, backend, path, pad):
+    if backend == "cuda":
+        import torch
+
+        from parth.train.cuda import CausalLM
+
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        network = CausalLM(model).to(device).eval()
+        state = torch.load(path, map_location="cpu", weights_only=True)
+        network.load_state_dict(state["model"])
+
+        def logits(ids):
+            with torch.inference_mode(), torch.autocast(device.type, dtype=torch.float16):
+                return network(torch.tensor([ids], device=device), last_only=True)[0, 0].float().cpu().numpy()
+
+    else:
+        import jax
+        import jax.numpy as jnp
+
+        from parth.train.tpu import decoder_functions, read_state
+
+        init, _, forward = decoder_functions(model)
+        params = jax.device_put(read_state(path, init, jax.random.key(0))[0])
+        compiled = jax.jit(forward)
+
+        def logits(ids):
+            padded = jnp.asarray([ids + [pad] * (model.length - len(ids))], dtype=jnp.int32)
+            return np.asarray(compiled(params, padded, jnp.int32(len(ids) - 1))[0])
+
+    return logits
+
+
+def reply(tokenizer, logits, messages, context, max_new, temperature, top_k, rng):
+    special = special_ids(tokenizer)
+    eos = special["<|eos|>"]
+    history = list(messages)
+    while True:
+        ids, _ = chat_tokens(tokenizer, history, generate=True)
+        if len(ids) < context:
+            break
+        start = int(history[0][0] == "system")
+        if len(history) - start <= 1:
+            raise ValueError("prompt does not fit the context window")
+        del history[start:start + 2]
+    generated = []
+    for _ in range(min(max_new, context - len(ids))):
+        scores = np.array(logits(ids), dtype=np.float64)
+        scores[[value for value in special.values() if value != eos]] = -np.inf
+        if temperature == 0:
+            token = int(np.argmax(scores))
+        else:
+            k = min(top_k, len(scores))
+            choices = np.argpartition(scores, -k)[-k:]
+            selected = scores[choices]
+            weights = np.exp((selected - selected.max()) / temperature)
+            token = int(rng.choice(choices, p=weights / weights.sum()))
+        if token == eos:
+            break
+        ids.append(token)
+        generated.append(token)
+    return tokenizer.decode(generated, skip_special_tokens=True).strip()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Run a manual Parth fluency check.")
+    parser.add_argument("--tokenizer", type=Path, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--checkpoint", type=Path, help="Local parth-checkpoint directory")
+    source.add_argument("--run", help="Checkpoint run in the private HF repo")
+    parser.add_argument("--checkpoint-repo", default="Katsugachi/parth-ckpt")
+    parser.add_argument("--prompts", action="store_true", help="Run the fixed prompts in greedy and sampled modes")
+    parser.add_argument("--system", default="You are Parth, a helpful chat assistant.")
+    parser.add_argument("--temperature", type=float, default=0.8)
+    parser.add_argument("--top-k", type=int, default=40)
+    parser.add_argument("--max-new", type=int, default=96)
+    parser.add_argument("--seed", type=int, default=17)
+    args = parser.parse_args()
+    if not np.isfinite(args.temperature) or args.temperature < 0 or min(args.top_k, args.max_new) < 1:
+        parser.error("temperature must be finite and nonnegative; token limits must be positive")
+
+    if args.checkpoint:
+        meta, path = read_checkpoint(args.checkpoint)
+        if sha256_file(path) != meta["sha256"]:
+            raise ValueError("local checkpoint checksum mismatch")
+    else:
+        store = Checkpoints(args.checkpoint_repo)
+        meta = store.latest(args.run)
+        if not meta:
+            raise ValueError(f"checkpoint run not found: {args.run}")
+        path = store.download(meta, None)
+
+    from tokenizers import Tokenizer
+
+    model = Decoder(**meta["model"])
+    special = special_ids(Tokenizer.from_file(str(args.tokenizer)))
+    tokenizer = validate_tokenizer(args.tokenizer, {"sha256": meta["data"]["tokenizer"],
+                                                     "vocab_size": model.vocab, "special_tokens": special})
+    logits = load_model(model, meta["backend"], path, special["<|pad|>"])
+    rng = np.random.default_rng(args.seed)
+    system = [("system", args.system)] if args.system else []
+
+    def respond(messages, temperature):
+        return reply(tokenizer, logits, messages, model.length, args.max_new, temperature, args.top_k, rng)
+
+    if args.prompts:
+        for prompt in PROMPTS:
+            messages = [*system, ("user", prompt)]
+            print(json.dumps({"prompt": prompt, "greedy": respond(messages, 0),
+                              "sampled": respond(messages, args.temperature)}, ensure_ascii=False), flush=True)
+        return
+
+    history = list(system)
+    while True:
+        try:
+            prompt = input("You> ").strip()
+        except (KeyboardInterrupt, EOFError):
+            break
+        if prompt == "/quit":
+            break
+        if prompt == "/reset":
+            history = list(system)
+        elif prompt:
+            try:
+                answer = respond([*history, ("user", prompt)], args.temperature)
+            except ValueError as error:
+                print(error)
+                continue
+            print(f"Parth> {answer}")
+            if answer:
+                history.extend((("user", prompt), ("assistant", answer)))
+
+
+if __name__ == "__main__":
+    main()

@@ -3,6 +3,7 @@ import torch.distributed as dist
 from torch import nn
 from torch.nn import functional as F
 
+from .chat import SFT, TARGET
 from .data import Batches
 from .session import train
 
@@ -32,9 +33,10 @@ class CausalLM(nn.Module):
 
     def rotary(self, x):
         a, b = x.chunk(2, dim=-1)
-        return torch.cat((a * self.cos - b * self.sin, b * self.cos + a * self.sin), dim=-1)
+        sin, cos = self.sin[:x.shape[-2]], self.cos[:x.shape[-2]]
+        return torch.cat((a * cos - b * sin, b * cos + a * sin), dim=-1)
 
-    def forward(self, data):
+    def forward(self, data, last_only=False):
         def norm(layer, x):
             return layer(x.float()).half()
 
@@ -47,7 +49,7 @@ class CausalLM(nn.Module):
             x = x + block["out"](a.transpose(1, 2).reshape(x.shape))
             gate, up = block["gate_up"](norm(block["ffn_norm"], x)).chunk(2, dim=-1)
             x = x + block["down"](F.silu(gate) * up)
-        return F.linear(norm(self.final_norm, x), self.embed.weight)
+        return F.linear(norm(self.final_norm, x[:, -1:] if last_only else x), self.embed.weight)
 
 
 class CudaDriver:
@@ -55,11 +57,15 @@ class CudaDriver:
         self.rank = rank
         self.device = torch.device("cuda", rank)
         self.network = CausalLM(session.model).to(self.device)
+        self.sft = session.identity.get("objective") == SFT
         assert sum(p.numel() for p in self.network.parameters()) == session.model.parameters
         self.optimizer = torch.optim.AdamW(self.network.parameters(), betas=(0.9, 0.999), weight_decay=0.01,
                                            fused=True)
         self.scaler = torch.amp.GradScaler("cuda", init_scale=128.0)
-        if session.state is not None:
+        if session.base is not None:
+            state = torch.load(session.base, map_location="cpu", weights_only=True)
+            self.network.load_state_dict(state["model"])
+        elif session.state is not None:
             state = torch.load(session.state, map_location="cpu", weights_only=True)
             self.network.load_state_dict(state["model"])
             self.optimizer.load_state_dict(state["optimizer"])
@@ -86,12 +92,22 @@ class CudaDriver:
             self.data.copy_(torch.from_numpy(batch.astype("int64")).view_as(self.data))
         dist.broadcast(self.data, src=0)
         data = self.data[self.rank]
+        ids = data & (TARGET - 1) if self.sft else data
+        targets = ids[:, 1:]
+        if self.sft:
+            mask = data[:, 1:] >= TARGET
+            targets = targets.masked_fill(~mask, -100)
+            count = mask.sum()
+            dist.all_reduce(count)
         self.optimizer.param_groups[0]["lr"] = lr
         for _ in range(8):
             self.optimizer.zero_grad(set_to_none=True)
             with torch.autocast("cuda", dtype=torch.float16):
-                logits = self.ddp(data[:, :-1])
-                loss = F.cross_entropy(logits.flatten(0, 1), data[:, 1:].reshape(-1))
+                logits = self.ddp(ids[:, :-1])
+                loss = F.cross_entropy(logits.flatten(0, 1), targets.reshape(-1),
+                                       reduction="sum" if self.sft else "mean")
+                if self.sft:
+                    loss = loss * dist.get_world_size() / count
             scale = self.scaler.get_scale()
             self.scaler.scale(loss).backward()
             self.scaler.unscale_(self.optimizer)
