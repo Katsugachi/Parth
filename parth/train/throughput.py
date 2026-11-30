@@ -145,9 +145,10 @@ def run_tpu(args, model):
         )
         return (params, first, second, count), jax.lax.pmean(loss, "replica")
 
-    state = jax.pmap(init, devices=devices)(jnp.broadcast_to(jax.random.key(0), (len(devices),)))
+    replica = {"axis_name": "replica", "devices": devices}
+    state = jax.pmap(init, **replica)(jnp.broadcast_to(jax.random.key(0), (len(devices),)))
     jax.block_until_ready(state)
-    train_step = jax.pmap(train_step, axis_name="replica", devices=devices, donate_argnums=(0,))
+    train_step = jax.pmap(train_step, donate_argnums=(0,), **replica)
     print("Compiling and warming up TPU training step", flush=True)
 
     def step():
