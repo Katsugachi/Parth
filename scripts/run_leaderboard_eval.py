@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 import argparse
+import hashlib
+import re
 import sys
 from pathlib import Path
 
@@ -11,10 +13,17 @@ def positive_int(value):
     return number
 
 
+def default_output_dir(checkpoint: str, limit: int | None) -> Path:
+    slug = re.sub(r"[^a-zA-Z0-9_.-]+", "-", checkpoint).strip(".-")[:72] or "checkpoint"
+    fingerprint = hashlib.sha256(checkpoint.encode()).hexdigest()[:12]
+    scope = "full" if limit is None else f"limit-{limit}"
+    return Path("results/open-slm") / f"{slug}-{fingerprint}" / scope
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run the Open SLM benchmark suite on a Hugging Face checkpoint.")
     parser.add_argument("checkpoint", help="Hugging Face model ID or local checkpoint directory")
-    parser.add_argument("--output-dir", type=Path, default=Path("results/open-slm"))
+    parser.add_argument("--output-dir", type=Path, help="Override the default per-checkpoint and per-run directory")
     parser.add_argument("--limit", type=positive_int, help="Evaluate only the first N examples of each task")
     parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
     parser.add_argument("--batch-size", type=positive_int, default=16, help="Batch size for lm-eval tasks")
@@ -29,8 +38,9 @@ def main():
     device = args.device if args.device != "auto" else ("cuda" if torch.cuda.is_available() else "cpu")
     if device == "cuda" and not torch.cuda.is_available():
         parser.error("CUDA requested, but no CUDA GPU is visible")
+    output_dir = args.output_dir if args.output_dir is not None else default_output_dir(args.checkpoint, args.limit)
     result = evaluate(args.checkpoint, device, args.limit, args.batch_size, args.trust_remote_code)
-    print(write_reports(result, args.output_dir), end="")
+    print(write_reports(result, output_dir), end="")
 
 
 if __name__ == "__main__":
