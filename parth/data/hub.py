@@ -89,16 +89,21 @@ class RemoteRun:
         meta = self.manifest["tokenizer"]
         return validate_tokenizer(self.download(meta["file"]), meta)
 
+    def load_shard(self, index, directory):
+        entry = self.manifest["shards"][index]
+        file = self.download(entry["file"], directory=directory)
+        try:
+            return read_shard(file, entry, self.manifest["sequence_length"],
+                              self.manifest["tokenizer"]["vocab_size"])
+        finally:
+            file.unlink()
+
     def iter_shards(self, start=0, stride=1, scratch=None):
         if not 0 <= start < stride:
             raise ValueError("start must be a non-negative index less than stride")
         with tempfile.TemporaryDirectory(prefix="parth-token-stream-", dir=scratch) as path:
-            for entry in self.manifest["shards"][start::stride]:
-                file = self.download(entry["file"], directory=path)
-                ids = read_shard(file, entry, self.manifest["sequence_length"],
-                                 self.manifest["tokenizer"]["vocab_size"])
-                file.unlink()
-                yield ids
+            for index in range(start, len(self.manifest["shards"]), stride):
+                yield self.load_shard(index, path)
 
 
 def verify(repo, run, revision):

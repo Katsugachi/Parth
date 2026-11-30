@@ -45,7 +45,8 @@ SOURCES = (
 )
 
 
-def plan_files(seed, parts=1, part=0):
+def plan_files(seed, parts=1, part=0, excluded=None):
+    excluded = excluded or {}
     def locate(spec):
         tree = HfApi().list_repo_tree(
             spec.repo, spec.directory, repo_type="dataset", revision=spec.revision, token=False,
@@ -55,7 +56,7 @@ def plan_files(seed, parts=1, part=0):
         if not files:
             raise ValueError(f"no matching parquet files: {spec.name}")
         random.Random(f"{seed}:{spec.name}").shuffle(files)
-        return files[part::parts]
+        return [path for path in files if path not in excluded.get(spec.name, ())][part::parts]
 
     with ThreadPoolExecutor(max_workers=len(SOURCES)) as pool:
         return dict(zip(SOURCES, pool.map(locate, SOURCES)))

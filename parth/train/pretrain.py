@@ -1,0 +1,122 @@
+"""Train Parth from pinned token shards and resume from a private Hub checkpoint."""
+
+import argparse
+import math
+import os
+import socket
+from dataclasses import asdict
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import monotonic
+
+from .checkpoint import Checkpoints
+from .data import resolve_runs
+from .schedule import WSD
+from .session import Session
+from .throughput import Decoder
+
+
+def prepare(args, checkpoints):
+    model = Decoder()
+    meta = checkpoints.latest(args.checkpoint_run)
+    if meta is not None:
+        args.resume_from = None
+    elif args.resume_from:
+        meta = checkpoints.latest(args.resume_from)
+        if meta is None:
+            raise ValueError(f"no checkpoint in {args.resume_from}")
+    if meta and args.data_revision and args.data_revision != meta["data"]["revision"]:
+        raise ValueError("data revision does not match checkpoint")
+    revision = meta["data"]["revision"] if meta else args.data_revision
+    runs, revision, (length, tokenizer, vocab) = resolve_runs(args.dataset, args.run, revision)
+    if (length, vocab) != (model.length, model.vocab):
+        raise ValueError("token shards do not match model length and vocabulary")
+    args.seed = args.seed if args.seed is not None else (meta["seed"] if meta else 17)
+    identity = {
+        "backend": args.backend, "seed": args.seed, "model": asdict(model),
+        "batch_rows": args.devices * args.batch_per_device,
+        "data": {"repo": args.dataset, "runs": args.run, "revision": revision, "tokenizer": tokenizer},
+    }
+    if meta:
+        if any(meta[key] != value for key, value in identity.items()):
+            raise ValueError("backend, model, batch size, seed or data differs from the saved run")
+        if meta["step"] < 1 or meta["row"] != meta["step"] * identity["batch_rows"]:
+            raise ValueError("invalid checkpoint data cursor")
+        schedule = WSD(**meta["schedule"])
+        if ((args.peak_lr is not None and args.peak_lr != schedule.peak)
+                or (args.warmup_steps is not None and args.warmup_steps != schedule.warmup)):
+            raise ValueError("cannot change peak LR or warmup when resuming")
+    else:
+        schedule = WSD(peak=args.peak_lr if args.peak_lr is not None else 3e-4,
+                       warmup=args.warmup_steps if args.warmup_steps is not None else 100)
+    if args.decay_steps is not None:
+        if schedule.decay_start is None:
+            schedule = schedule.begin_decay(meta["step"] if meta else 0, args.decay_steps)
+        elif schedule.decay_steps != args.decay_steps:
+            raise ValueError("cannot change the length of an active decay")
+    print(f"DATA revision={revision} runs={','.join(args.run)}", flush=True)
+    state = checkpoints.download(meta, args.scratch) if meta else None
+    return Session(model, schedule, identity, meta, state), runs
+
+
+def run_cuda(args, session, runs, checkpoints):
+    import torch
+
+    from .cuda import worker
+
+    names = [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())]
+    print(f"PyTorch {torch.__version__}; CUDA devices: {names}", flush=True)
+    if len(names) != args.devices:
+        raise RuntimeError(f"expected {args.devices} CUDA devices, found {names}")
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    torch.multiprocessing.spawn(worker, args=(args, session, runs, checkpoints, port), nprocs=args.devices)
+
+
+def main(argv=None):
+    start = monotonic()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("backend", choices=("tpu", "cuda"))
+    parser.add_argument("--dataset", default="Katsugachi/parth-pretrain-tokens")
+    parser.add_argument("--run", required=True, action="append", help="Data run; repeat in stream order")
+    parser.add_argument("--data-revision", help="Dataset commit; auto-pinned on the first session")
+    parser.add_argument("--checkpoint-repo", default="Katsugachi/parth-ckpt")
+    parser.add_argument("--checkpoint-run", required=True)
+    parser.add_argument("--resume-from", help="Initialize a new checkpoint run from another run's latest step")
+    parser.add_argument("--devices", type=int, help="Required local device count (TPU: 8, CUDA: 2)")
+    parser.add_argument("--batch-per-device", type=int, default=1)
+    parser.add_argument("--seed", type=int)
+    parser.add_argument("--checkpoint-seconds", type=float, default=1800)
+    parser.add_argument("--max-seconds", type=float, default=31_200)
+    parser.add_argument("--max-steps", type=int, help="Absolute step limit across sessions")
+    parser.add_argument("--log-every", type=int, default=20)
+    parser.add_argument("--peak-lr", type=float)
+    parser.add_argument("--warmup-steps", type=int)
+    parser.add_argument("--decay-steps", type=int, help="Start WSD decay now, or resume the recorded decay")
+    parser.add_argument("--scratch", type=Path, help="Parent directory for disposable shards and checkpoint files")
+    args = parser.parse_args(argv)
+    if args.devices is None:
+        args.devices = 8 if args.backend == "tpu" else 2
+    if (min(args.devices, args.batch_per_device, args.log_every) < 1
+            or any(not math.isfinite(x) or x <= 0 for x in (args.checkpoint_seconds, args.max_seconds))
+            or any(x is not None and x < 1 for x in (args.max_steps, args.decay_steps))):
+        parser.error("device count, batch, durations and step limits must be positive")
+    if len(set(args.run)) != len(args.run):
+        parser.error("--run accepts each data run only once")
+    args.deadline = start + args.max_seconds
+    with TemporaryDirectory(prefix="parth-train-", dir=args.scratch) as scratch:
+        args.scratch = Path(scratch)
+        checkpoints = Checkpoints(args.checkpoint_repo)
+        session, runs = prepare(args, checkpoints)
+        if args.backend == "tpu":
+            from .tpu import run_tpu
+
+            run_tpu(args, session, runs, checkpoints)
+        else:
+            run_cuda(args, session, runs, checkpoints)
+
+
+if __name__ == "__main__":
+    main()

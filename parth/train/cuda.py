@@ -1,0 +1,121 @@
+import torch
+import torch.distributed as dist
+from torch import nn
+from torch.nn import functional as F
+
+from .data import Batches
+from .session import train
+
+
+class CausalLM(nn.Module):
+    def __init__(self, model):
+        super().__init__()
+        h, f = model.width, model.intermediate
+        self.heads = model.heads
+        self.embed = nn.Embedding(model.vocab, h)
+        self.blocks = nn.ModuleList(nn.ModuleDict({
+            "attn_norm": nn.RMSNorm(h, eps=1e-5),
+            "ffn_norm": nn.RMSNorm(h, eps=1e-5),
+            "qkv": nn.Linear(h, 3 * h, bias=False),
+            "out": nn.Linear(h, h, bias=False),
+            "gate_up": nn.Linear(h, 2 * f, bias=False),
+            "down": nn.Linear(f, h, bias=False),
+        }) for _ in range(model.layers))
+        self.final_norm = nn.RMSNorm(h, eps=1e-5)
+        for module in self.modules():
+            if isinstance(module, (nn.Linear, nn.Embedding)):
+                nn.init.normal_(module.weight, std=0.02)
+        d = h // model.heads
+        angles = torch.arange(model.length)[:, None] / 10000 ** (torch.arange(0, d, 2) / d)
+        self.register_buffer("sin", angles.sin().half(), persistent=False)
+        self.register_buffer("cos", angles.cos().half(), persistent=False)
+
+    def rotary(self, x):
+        a, b = x.chunk(2, dim=-1)
+        return torch.cat((a * self.cos - b * self.sin, b * self.cos + a * self.sin), dim=-1)
+
+    def forward(self, data):
+        def norm(layer, x):
+            return layer(x.float()).half()
+
+        x = self.embed(data).half()
+        for block in self.blocks:
+            shape = (*data.shape, self.heads, x.shape[-1] // self.heads)
+            q, k, v = (t.reshape(shape).transpose(1, 2)
+                       for t in block["qkv"](norm(block["attn_norm"], x)).chunk(3, dim=-1))
+            a = F.scaled_dot_product_attention(self.rotary(q), self.rotary(k), v, is_causal=True)
+            x = x + block["out"](a.transpose(1, 2).reshape(x.shape))
+            gate, up = block["gate_up"](norm(block["ffn_norm"], x)).chunk(2, dim=-1)
+            x = x + block["down"](F.silu(gate) * up)
+        return F.linear(norm(self.final_norm, x), self.embed.weight)
+
+
+class CudaDriver:
+    def __init__(self, rank, args, session):
+        self.rank = rank
+        self.device = torch.device("cuda", rank)
+        self.network = CausalLM(session.model).to(self.device)
+        assert sum(p.numel() for p in self.network.parameters()) == session.model.parameters
+        self.optimizer = torch.optim.AdamW(self.network.parameters(), betas=(0.9, 0.999), weight_decay=0.01,
+                                           fused=True)
+        self.scaler = torch.amp.GradScaler("cuda", init_scale=128.0)
+        if session.state is not None:
+            state = torch.load(session.state, map_location="cpu", weights_only=True)
+            self.network.load_state_dict(state["model"])
+            self.optimizer.load_state_dict(state["optimizer"])
+            self.scaler.load_state_dict(state["scaler"])
+        self.ddp = nn.parallel.DistributedDataParallel(self.network, device_ids=[rank], broadcast_buffers=False,
+                                                       gradient_as_bucket_view=True)
+        self.data = torch.empty((args.devices, args.batch_per_device, session.model.length + 1),
+                                device=self.device, dtype=torch.long)
+        self.flags = torch.empty(2, device=self.device, dtype=torch.int32)
+
+    def sync_flags(self, stop, save):
+        if self.rank == 0:
+            self.flags[0] = stop
+            self.flags[1] = save
+        dist.broadcast(self.flags, src=0)
+        return self.flags.tolist()
+
+    def save(self, path):
+        torch.save({"model": self.network.state_dict(), "optimizer": self.optimizer.state_dict(),
+                    "scaler": self.scaler.state_dict()}, path)
+
+    def step(self, batch, lr):
+        if self.rank == 0:
+            self.data.copy_(torch.from_numpy(batch.astype("int64")).view_as(self.data))
+        dist.broadcast(self.data, src=0)
+        data = self.data[self.rank]
+        self.optimizer.param_groups[0]["lr"] = lr
+        for _ in range(8):
+            self.optimizer.zero_grad(set_to_none=True)
+            with torch.autocast("cuda", dtype=torch.float16):
+                logits = self.ddp(data[:, :-1])
+                loss = F.cross_entropy(logits.flatten(0, 1), data[:, 1:].reshape(-1))
+            scale = self.scaler.get_scale()
+            self.scaler.scale(loss).backward()
+            self.scaler.unscale_(self.optimizer)
+            nn.utils.clip_grad_norm_(self.network.parameters(), 1.0)
+            self.scaler.step(self.optimizer)
+            self.scaler.update()
+            if self.scaler.get_scale() >= scale:
+                break
+        else:
+            raise RuntimeError("FP16 repeatedly overflowed on the same batch")
+        loss = loss.detach()
+        dist.all_reduce(loss, op=dist.ReduceOp.AVG)
+        return loss.item()
+
+
+def worker(rank, args, session, runs, checkpoints, port):
+    torch.set_num_threads(1)
+    torch.cuda.set_device(rank)
+    torch.manual_seed(args.seed)
+    dist.init_process_group("nccl", init_method=f"tcp://127.0.0.1:{port}", rank=rank,
+                            world_size=args.devices, device_id=torch.device("cuda", rank))
+    try:
+        driver = CudaDriver(rank, args, session)
+        source = Batches(runs, args.scratch) if rank == 0 else None
+        train(args, session, source, checkpoints if rank == 0 else None, driver)
+    finally:
+        dist.destroy_process_group()
