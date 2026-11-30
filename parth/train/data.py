@@ -101,5 +101,11 @@ class Batches:
         return np.concatenate(pieces, axis=0) if len(pieces) > 1 else pieces[0]
 
     def training_batch(self, row, count):
-        data = self.batch(row, count + 1)
-        return np.concatenate((data[:-1], data[1:, :1]), axis=1)
+        lookahead = row + count < self.rows
+        data = self.batch(row, count + lookahead)
+        next_tokens = data[1:, :1]
+        if not lookahead:
+            tokenizer = self.table[-1][0].manifest["tokenizer"]
+            eos = tokenizer["special_tokens"]["<|eos|>"]
+            next_tokens = np.concatenate((next_tokens, np.array([[eos]], dtype=data.dtype)), axis=0)
+        return np.concatenate((data[:count], next_tokens), axis=1)

@@ -56,7 +56,7 @@ class PretrainingTest(unittest.TestCase):
         self.assertEqual(first.loaded, [1])
         self.assertEqual(second.loaded, [0])
         with self.assertRaisesRegex(ValueError, "outside"):
-            batches.training_batch(4, 1)
+            batches.training_batch(5, 1)
 
     def test_pilot_filter_matches_token_documents_crossing_shard_boundaries(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -109,6 +109,28 @@ class PretrainingTest(unittest.TestCase):
             self.assertEqual(calls["batch"], [[8, 9, 10], [10, 11, 12]])
             self.assertEqual(calls["lr"], session.schedule.lr(2))
             self.assertEqual((calls["meta"]["step"], calls["meta"]["row"]), (3, 6))
+
+    def test_train_includes_last_full_batch_without_an_extra_shard_row(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = SimpleNamespace(devices=2, batch_per_device=1, resume_from=None, deadline=float("inf"),
+                                   max_steps=2, checkpoint_seconds=1800, backend="cuda", log_every=20,
+                                   scratch=Path(directory), checkpoint_run="test")
+            run = SourceRun([[0, 1], [2, 3]], [[4, 5], [6, 7]])
+            run.manifest["tokenizer"] = {"special_tokens": {"<|eos|>": 15}}
+            source = Batches([run], None)
+            session = Session(Decoder(), WSD(), {"backend": "cuda"}, None, None)
+            rows, checkpoints = [], []
+
+            def step(batch, lr):
+                rows.extend(batch.tolist())
+                return 2.5
+
+            driver = SimpleNamespace(sync_flags=lambda stop, save: (stop, save), step=step,
+                                     save=lambda path: path.write_bytes(b"optimizer state"))
+            train(args, session, source,
+                  SimpleNamespace(save=lambda run, meta, path: checkpoints.append(meta)), driver)
+            self.assertEqual((checkpoints[-1]["step"], checkpoints[-1]["row"]), (2, 4))
+            self.assertEqual(rows, [[0, 1, 2], [2, 3, 4], [4, 5, 6], [6, 7, 15]])
 
     def test_checkpoint_metadata_and_state_share_one_parent_guarded_commit(self):
         with tempfile.TemporaryDirectory() as directory, patch("parth.train.checkpoint.HfApi") as api:
