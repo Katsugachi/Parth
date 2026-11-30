@@ -29,3 +29,24 @@ python scripts/push_kaggle_eval.py YOUR_KAGGLE_USER/parth-eval HuggingFaceTB/Smo
 kaggle kernels logs --follow YOUR_KAGGLE_USER/parth-eval
 kaggle kernels output YOUR_KAGGLE_USER/parth-eval
 ```
+
+## Training throughput
+
+The benchmark trains a 138.4M-parameter Llama-style decoder (32,768-token
+vocabulary, 2,048-token sequences) on synthetic tokens. It times full forward,
+backward, gradient synchronization, and AdamW steps after warmup. It excludes
+compilation, dataset reads, checkpointing, and evaluation.
+
+```sh
+python scripts/push_kaggle_throughput.py YOUR_KAGGLE_USER/parth-tpu-throughput tpu
+python scripts/push_kaggle_throughput.py YOUR_KAGGLE_USER/parth-gpu-throughput cuda
+kaggle kernels output YOUR_KAGGLE_USER/parth-tpu-throughput
+```
+
+These jobs use Kaggle's preinstalled JAX on TPU v5e-8 (BF16) or PyTorch on T4 x2
+(FP16) and will fail rather than fall back to CPU. Use
+`python -m parth.train.throughput --help` to run directly on a matching runtime.
+The report gives aggregate tokens/s, tokens at that rate over 20 hours, and
+estimated model FLOPs utilization (MFU). MFU uses `6 * parameters + 6 * layers *
+width * sequence_length` useful FLOPs/token, including causal attention, and
+dense Tensor Core/MXU peaks of 65 TFLOPS per T4 and 197 TFLOPS per v5e chip.
