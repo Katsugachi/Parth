@@ -15,7 +15,10 @@ SUBMISSION_PREFIX = "# parth-submission: "
 
 
 def push(backend, datasets, trainer_args, timeout=32400, previous_step=None, *, submission_id=None, base_kernel=None):
-    kernel = (SFT_KERNELS if "--sft" in trainer_args else KERNELS)[backend]
+    sft = "--sft" in trainer_args
+    if sft and previous_step is None and not base_kernel:
+        raise ValueError("--base-kernel is required for the first SFT session")
+    kernel = (SFT_KERNELS if sft else KERNELS)[backend]
     root = Path(__file__).resolve().parents[1]
     bundle = io.BytesIO()
     with zipfile.ZipFile(bundle, "w", compression=zipfile.ZIP_DEFLATED) as archive:
@@ -76,8 +79,11 @@ def main():
         parser.error("invalid timeout or previous step")
     if args.base_kernel and ("--sft" not in args.trainer_args or args.previous_step is not None):
         parser.error("--base-kernel is only for the initial SFT session")
-    push(args.backend, args.dataset_source, args.trainer_args, args.timeout, args.previous_step,
-         base_kernel=args.base_kernel)
+    try:
+        push(args.backend, args.dataset_source, args.trainer_args, args.timeout, args.previous_step,
+             base_kernel=args.base_kernel)
+    except ValueError as error:
+        parser.error(str(error))
 
 
 if __name__ == "__main__":

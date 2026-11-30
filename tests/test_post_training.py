@@ -60,6 +60,13 @@ class PostTrainingTest(unittest.TestCase):
             self.assertEqual(reply(self.tokenizer, logits, [("user", "Hi")], 16, 8, temperature, 1,
                                    np.random.default_rng(17)), "Hello")
 
+    def test_kaggle_refuses_fresh_sft_without_base_kernel(self):
+        with patch("scripts.push_kaggle_pretrain.subprocess.check_output",
+                   return_value="Kernel version 1 successfully pushed.\n") as submit:
+            with self.assertRaisesRegex(ValueError, "--base-kernel is required for the first SFT session"):
+                push("tpu", ["owner/chat-data"], ["--sft"])
+            submit.assert_not_called()
+
     def test_kaggle_mounts_base_only_before_sft_resume(self):
         def submitted(command, **kwargs):
             path = Path(command[command.index("--path") + 1])
