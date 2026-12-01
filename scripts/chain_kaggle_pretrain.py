@@ -93,17 +93,28 @@ def run(args):
     args.workspace.mkdir(parents=True, exist_ok=True)
     journal = args.workspace / "chain.json"
     kernel = (SFT_KERNELS if sft else KERNELS)[args.backend]
-    step_tokens = Decoder().length * args.batch_per_device * (2 if args.backend == "cuda" else 8)
-    limit = args.tokens // step_tokens
-    if limit < 1:
-        raise ValueError("token budget must fit at least one global batch")
-    configuration = {key: value for key, value in vars(args).items() if key != "workspace"
-                     and not (key in {"base_run", "base_step", "base_kernel", "peak_lr"} and value is None)}
+    batch_rows = args.batch_per_device * (2 if args.backend == "cuda" else 8)
+    length = Decoder().length
+    resume_dataset = getattr(args, "resume_dataset", None)
+    controls = {"workspace", "stop_after_version", "max_sessions"}
+    optional = {"base_run", "base_step", "base_kernel", "peak_lr", "resume_dataset"}
+    configuration = {key: value for key, value in vars(args).items()
+                     if key not in controls and not (key in optional and value is None)}
     progress = {"configuration": configuration, "completed_step": 0, "pending_version": None}
     if journal.exists():
         progress = json.loads(journal.read_text())
         if progress["configuration"] != configuration:
             raise ValueError("driver arguments do not match saved chain")
+    elif resume_dataset:
+        seed = Checkpoints(args.checkpoint_repo).latest(args.checkpoint_run)
+        if (seed is None or seed["backend"] != args.backend or seed["batch_rows"] != batch_rows
+                or seed["data"]["runs"] != args.run or not valid_cursor(seed)):
+            raise ValueError("resume dataset requires a matching durable checkpoint")
+        progress.update(completed_step=seed["step"], row_offset=seed.get("row_offset", 0))
+    row_offset = progress.get("row_offset", 0)
+    limit = (args.tokens // length - row_offset) // batch_rows
+    if limit < 1:
+        raise ValueError("token budget must fit at least one global batch")
 
     def persist():
         temporary = journal.with_suffix(".tmp")
@@ -114,7 +125,14 @@ def run(args):
         previous = progress["completed_step"]
         if progress["pending_version"] is None:
             intent = progress.get("pending_submission")
-            if previous == 0 and intent is None:
+            if intent is None:
+                stop_version = getattr(args, "stop_after_version", None)
+                sessions = getattr(args, "max_sessions", None)
+                if (stop_version is not None and progress.get("completed_version", 0) >= stop_version
+                        or sessions is not None and progress.get("completed_sessions", 0) >= sessions):
+                    print(f"Chain paused after archiving {kernel}/{progress['completed_version']}", flush=True)
+                    return
+            if previous == 0 and intent is None and not resume_dataset:
                 saved = Checkpoints(args.checkpoint_repo).latest(args.checkpoint_run)
                 if saved is not None:
                     raise ValueError("existing checkpoint run: reuse its workspace or choose a new --checkpoint-run")
@@ -134,7 +152,8 @@ def run(args):
                     intent = {"id": uuid4().hex, "previous_version": version}
                     progress["pending_submission"] = intent
                     persist()
-                progress["pending_version"] = push_next(args, limit, previous, intent["id"])
+                initial_dataset = resume_dataset if last_completed is None else None
+                progress["pending_version"] = push_next(args, limit, previous, intent["id"], initial_dataset)
             progress.pop("pending_submission", None)
             persist()
         version = progress["pending_version"]
@@ -142,26 +161,33 @@ def run(args):
         await_session(ref, args.workspace / f"version-{version}.log")
         progress["completed_step"] = archive(ref, args, previous, limit)
         progress["completed_version"] = version
+        progress["completed_sessions"] = progress.get("completed_sessions", 0) + 1
         progress["pending_version"] = None
         persist()
-    print(f"Token budget reached: {progress['completed_step'] * step_tokens:,} tokens", flush=True)
+    print(f"Token budget reached: {(progress['completed_step'] * batch_rows + row_offset) * length:,} tokens",
+          flush=True)
 
 
-def push_next(args, limit, previous, submission_id):
+def push_next(args, limit, previous, submission_id, resume_dataset=None):
     arguments = ["--checkpoint-run", args.checkpoint_run, "--max-steps", str(limit),
                  "--max-seconds", str(args.session_seconds), "--checkpoint-seconds",
                  str(args.checkpoint_seconds), "--batch-per-device", str(args.batch_per_device),
-                 "--log-every", str(args.log_every), "--warmup-steps", str(args.warmup_steps)]
+                 "--log-every", str(args.log_every)]
+    if not getattr(args, "resume_dataset", None):
+        arguments += ["--warmup-steps", str(args.warmup_steps)]
     for name in args.run:
         arguments += ["--run", name]
     options = {"submission_id": submission_id}
+    if resume_dataset:
+        options["resume_dataset"] = resume_dataset
     if getattr(args, "base_run", None):
         arguments += ["--sft", "--base-run", args.base_run, "--base-step", str(args.base_step)]
         if args.base_kernel:
             options["base_kernel"] = args.base_kernel
     if getattr(args, "peak_lr", None) is not None:
         arguments += ["--peak-lr", str(args.peak_lr)]
-    return push(args.backend, args.dataset_source, arguments, args.timeout, previous or None, **options)
+    step = previous if previous or resume_dataset else None
+    return push(args.backend, args.dataset_source, arguments, args.timeout, step, **options)
 
 
 def main():
@@ -183,6 +209,9 @@ def main():
     parser.add_argument("--base-step", type=int)
     parser.add_argument("--base-kernel", help="Completed kernel that provides the initial SFT base checkpoint")
     parser.add_argument("--peak-lr", type=float)
+    parser.add_argument("--resume-dataset", help="Private parth-checkpoint dataset for the first resumed session")
+    parser.add_argument("--stop-after-version", type=int, help="Pause after archiving this Kaggle kernel version")
+    parser.add_argument("--max-sessions", type=int, help="Pause after this many completed sessions in the workspace")
     args = parser.parse_args()
     if (not 0 < args.session_seconds < args.timeout <= 32_400
             or min(args.checkpoint_seconds, args.batch_per_device, args.log_every) < 1
@@ -192,6 +221,10 @@ def main():
         parser.error("SFT needs both --base-run and positive --base-step")
     if args.base_kernel and not args.base_run:
         parser.error("--base-kernel requires --base-run")
+    if args.resume_dataset and (args.base_run or args.resume_dataset.split("/")[-1] != "parth-checkpoint"):
+        parser.error("--resume-dataset requires pretraining and a private dataset named parth-checkpoint")
+    if any(value is not None and value < 1 for value in (args.stop_after_version, args.max_sessions)):
+        parser.error("chain pause limits must be positive")
     run(args)
 
 

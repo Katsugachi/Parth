@@ -106,3 +106,18 @@ class PostTrainingTest(unittest.TestCase):
         self.assertEqual([item["id"] for item in metadata], [SFT_KERNELS["tpu"]] * 2)
         self.assertEqual([item["kernel_sources"] for item in metadata], [[KERNELS["tpu"]], [SFT_KERNELS["tpu"]]])
         self.assertTrue(all(item["is_private"] and not item["enable_internet"] for item in metadata))
+
+    def test_kaggle_pretraining_resume_dataset_replaces_self_kernel_mount(self):
+        def submitted(command, **kwargs):
+            path = Path(command[command.index("--path") + 1])
+            metadata = json.loads((path / "kernel-metadata.json").read_text())
+            self.assertEqual(metadata["dataset_sources"], ["owner/main", "owner/parth-checkpoint"])
+            self.assertEqual(metadata["kernel_sources"], [])
+            self.assertIn("'--kaggle-resume-step', '0'", (path / "train_kernel.py").read_text())
+            self.assertTrue(metadata["is_private"])
+            self.assertFalse(metadata["enable_internet"])
+            return "Kernel version 2 successfully pushed.\n"
+
+        with patch("scripts.push_kaggle_pretrain.subprocess.check_output", side_effect=submitted):
+            self.assertEqual(push("tpu", ["owner/main"], [], previous_step=0,
+                                  resume_dataset="owner/parth-checkpoint"), 2)

@@ -245,6 +245,50 @@ class PretrainingTest(unittest.TestCase):
                     run_chain(args)
                 push.assert_not_called()
 
+    def test_chain_archives_pending_version_and_pauses_without_pushing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = dict(backend="cuda", tokens=16_384, batch_per_device=1)
+            journal = root / "chain.json"
+            journal.write_text(json.dumps(dict(configuration=config, completed_step=1, pending_version=6)))
+            args = SimpleNamespace(workspace=root, stop_after_version=6, **config)
+            with (patch("scripts.chain_kaggle_pretrain.push") as push,
+                  patch("scripts.chain_kaggle_pretrain.await_session"),
+                  patch("scripts.chain_kaggle_pretrain.archive", return_value=2) as archive):
+                run_chain(args)
+                run_chain(args)
+                archive.assert_called_once_with("katsugachi/parth-t4-pretrain-pilot/6", args, 1, 4)
+                push.assert_not_called()
+            self.assertIsNone(json.loads(journal.read_text())["pending_version"])
+
+    def test_tpu_chain_seeds_once_from_dataset_then_resumes_from_kernel_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = SimpleNamespace(
+                workspace=Path(directory), backend="tpu", tokens=65_536, run=["main"],
+                dataset_source=["owner/main"], checkpoint_run="migration", checkpoint_repo="owner/checkpoints",
+                session_seconds=320, checkpoint_seconds=180, timeout=1200, batch_per_device=1,
+                log_every=20, warmup_steps=100, resume_dataset="owner/parth-checkpoint", max_sessions=2)
+            with (patch("scripts.chain_kaggle_pretrain.push", side_effect=[2, 3]) as push,
+                  patch("scripts.chain_kaggle_pretrain.Checkpoints") as checkpoints,
+                  patch("scripts.chain_kaggle_pretrain.latest_kernel", side_effect=[
+                      (1, "COMPLETE", None), (2, "COMPLETE", None)]),
+                  patch("scripts.chain_kaggle_pretrain.await_session"),
+                  patch("scripts.chain_kaggle_pretrain.archive", side_effect=[1, 2]) as archive):
+                checkpoints.return_value.latest.return_value = {
+                    "backend": "tpu", "batch_rows": 8, "step": 0, "row": 6, "row_offset": 6,
+                    "optimizer_step_offset": 3, "data": {"runs": ["main"]},
+                }
+                run_chain(args)
+                run_chain(args)
+            first, second = push.call_args_list
+            self.assertEqual((first.args[-1], second.args[-1]), (0, 1))
+            self.assertEqual(first.kwargs["resume_dataset"], "owner/parth-checkpoint")
+            self.assertNotIn("resume_dataset", second.kwargs)
+            self.assertTrue(all("--warmup-steps" not in call.args[2] for call in (first, second)))
+            self.assertEqual([call.args[3] for call in archive.call_args_list], [3, 3])
+            progress = json.loads((args.workspace / "chain.json").read_text())
+            self.assertEqual((progress["completed_step"], progress["completed_sessions"]), (2, 2))
+
     def test_archive_does_not_supersede_checkpoint_created_after_training_started(self):
         with tempfile.TemporaryDirectory() as directory:
             args = SimpleNamespace(workspace=Path(directory), backend="cuda", checkpoint_run="validation",
