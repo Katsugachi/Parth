@@ -14,10 +14,13 @@ SFT_KERNELS = {"cuda": "katsugachi/parth-sft-t4", "tpu": "katsugachi/parth-sft-t
 SUBMISSION_PREFIX = "# parth-submission: "
 
 
-def push(backend, datasets, trainer_args, timeout=32400, previous_step=None, *, submission_id=None, base_kernel=None):
+def push(backend, datasets, trainer_args, timeout=32400, previous_step=None, *, submission_id=None,
+         base_kernel=None, resume_dataset=None):
     sft = "--sft" in trainer_args
     if sft and previous_step is None and not base_kernel:
         raise ValueError("--base-kernel is required for the first SFT session")
+    if resume_dataset and (sft or previous_step is None or base_kernel):
+        raise ValueError("a resume dataset requires a pretraining resume step and no base kernel")
     kernel = (SFT_KERNELS if sft else KERNELS)[backend]
     root = Path(__file__).resolve().parents[1]
     bundle = io.BytesIO()
@@ -49,8 +52,10 @@ with tempfile.TemporaryDirectory(prefix='parth-code-') as root:
         "id": kernel, "title": kernel.split("/")[1].replace("-", " ").title(),
         "code_file": "train_kernel.py", "language": "python", "kernel_type": "script",
         "is_private": True, "enable_gpu": backend == "cuda", "enable_tpu": backend == "tpu",
-        "enable_internet": False, "dataset_sources": datasets, "competition_sources": [],
-        "kernel_sources": [kernel] if previous_step is not None else ([base_kernel] if base_kernel else []),
+        "enable_internet": False, "dataset_sources": [*datasets, resume_dataset] if resume_dataset else datasets,
+        "competition_sources": [],
+        "kernel_sources": [kernel] if previous_step is not None and not resume_dataset else (
+            [base_kernel] if base_kernel else []),
     }
     accelerator = "TpuV5E8" if backend == "tpu" else "NvidiaTeslaT4"
     with tempfile.TemporaryDirectory(prefix="parth-kaggle-train-") as path:
