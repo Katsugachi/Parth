@@ -99,6 +99,16 @@ def can_extend(progress, configuration):
                                  run=configuration["run"], dataset_source=configuration["dataset_source"])
 
 
+def completed_session_count(progress):
+    if "completed_sessions" in progress:
+        return progress["completed_sessions"]
+    if progress.get("completed_version") is not None:
+        return None
+    if progress["configuration"].get("resume_dataset") or progress["completed_step"] == 0:
+        return 0
+    return None
+
+
 def run(args):
     sft = bool(getattr(args, "base_run", None))
     if sft and not getattr(args, "base_kernel", None):
@@ -136,9 +146,7 @@ def run(args):
         temporary.write_text(json.dumps(progress, indent=2, sort_keys=True))
         temporary.replace(journal)
 
-    completed_sessions = progress.get("completed_sessions")
-    if completed_sessions is None and not progress["completed_step"] and not progress.get("completed_version"):
-        completed_sessions = 0
+    completed_sessions = completed_session_count(progress)
 
     def should_pause():
         stop_version = getattr(args, "stop_after_version", None)

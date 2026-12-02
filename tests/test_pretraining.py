@@ -358,6 +358,36 @@ class PretrainingTest(unittest.TestCase):
             progress = json.loads((args.workspace / "chain.json").read_text())
             self.assertEqual((progress["completed_step"], progress["completed_sessions"]), (2, 2))
 
+    def test_legacy_seeded_chain_recovers_first_submission_under_a_session_cap(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = dict(backend="tpu", tokens=65_536, run=["main"], dataset_source=["owner/main"],
+                          batch_per_device=1, checkpoint_run="migration", session_seconds=320,
+                          checkpoint_seconds=180, timeout=1200, log_every=20, warmup_steps=100,
+                          resume_dataset="owner/parth-checkpoint")
+            args = SimpleNamespace(workspace=root, max_sessions=1, **config)
+            journal = root / "chain.json"
+            saved = dict(configuration=config, completed_step=2, row_offset=0, pending_version=None,
+                         pending_submission={"id": "seeded", "previous_version": 1})
+            for accepted in (False, True):
+                with self.subTest(accepted=accepted):
+                    journal.write_text(json.dumps(saved))
+                    latest = (2, "COMPLETE", "seeded") if accepted else (1, "COMPLETE", None)
+                    with (patch("scripts.chain_kaggle_pretrain.latest_kernel", return_value=latest),
+                          patch("scripts.chain_kaggle_pretrain.push", return_value=2) as push,
+                          patch("scripts.chain_kaggle_pretrain.await_session"),
+                          patch("scripts.chain_kaggle_pretrain.archive", return_value=3) as archive):
+                        run_chain(args)
+                        run_chain(args)
+                        archive.assert_called_once_with("katsugachi/parth-pretrain-tpu/2", args, 2, 4)
+                        if accepted:
+                            push.assert_not_called()
+                        else:
+                            push.assert_called_once()
+                            self.assertEqual(push.call_args.args[-1], 2)
+                            self.assertEqual(push.call_args.kwargs["resume_dataset"], config["resume_dataset"])
+                    self.assertEqual(json.loads(journal.read_text())["completed_sessions"], 1)
+
     def test_legacy_chain_does_not_assume_zero_completed_sessions_under_a_cap(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
