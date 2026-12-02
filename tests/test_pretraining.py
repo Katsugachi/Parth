@@ -352,6 +352,36 @@ class PretrainingTest(unittest.TestCase):
             progress = json.loads((args.workspace / "chain.json").read_text())
             self.assertEqual((progress["completed_step"], progress["completed_sessions"]), (2, 2))
 
+    def test_legacy_chain_does_not_assume_zero_completed_sessions_under_a_cap(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = dict(backend="cuda", tokens=16_384, batch_per_device=1)
+            journal = root / "chain.json"
+            archived = dict(configuration=config, completed_step=1, completed_version=6, pending_version=None)
+            args = SimpleNamespace(workspace=root, max_sessions=2, **config)
+            for pending in (None, 7):
+                with self.subTest(pending=pending):
+                    journal.write_text(json.dumps(dict(archived, pending_version=pending)))
+                    with (patch("scripts.chain_kaggle_pretrain.latest_kernel") as latest_kernel,
+                          patch("scripts.chain_kaggle_pretrain.push") as push,
+                          patch("scripts.chain_kaggle_pretrain.await_session"),
+                          patch("scripts.chain_kaggle_pretrain.archive", return_value=2) as archive):
+                        with self.assertRaisesRegex(ValueError, "legacy chain has no completed-session count"):
+                            run_chain(args)
+                        latest_kernel.assert_not_called()
+                        push.assert_not_called()
+                        self.assertEqual(archive.call_count, int(pending is not None))
+                    progress = json.loads(journal.read_text())
+                    self.assertIsNone(progress["pending_version"])
+                    self.assertNotIn("completed_sessions", progress)
+            intent = {"id": "not-yet-accepted", "previous_version": 6}
+            journal.write_text(json.dumps(dict(archived, pending_submission=intent)))
+            with (patch("scripts.chain_kaggle_pretrain.latest_kernel", return_value=(6, "COMPLETE", None)),
+                  patch("scripts.chain_kaggle_pretrain.push") as push):
+                with self.assertRaisesRegex(ValueError, "legacy chain has no completed-session count"):
+                    run_chain(args)
+                push.assert_not_called()
+
     def test_archive_does_not_supersede_checkpoint_created_after_training_started(self):
         with tempfile.TemporaryDirectory() as directory:
             args = SimpleNamespace(workspace=Path(directory), backend="cuda", checkpoint_run="validation",

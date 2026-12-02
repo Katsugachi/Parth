@@ -158,6 +158,9 @@ Use `--stop-after-version N` to archive an already submitted session without
 launching its successor. Use `--max-sessions N` to cap the number of sessions
 completed in the workspace; set it and `--timeout` together to stay within
 your remaining accelerator quota. Both controls can change on restart.
+If an older journal has already archived a session but lacks
+`completed_sessions`, verify its archive history and record the total in the
+journal before starting another session with `--max-sessions`.
 
 For a TPU cutover, archive the converted checkpoint in a new checkpoint run
 and mirror the identical `latest.json` (with a local state filename) and

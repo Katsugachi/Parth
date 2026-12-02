@@ -114,7 +114,8 @@ def run(args):
     configuration = {key: value for key, value in vars(args).items()
                      if key not in controls and not (key in optional and value is None)
                      and not (key == "append_mounted_runs" and not value)}
-    progress = {"configuration": configuration, "completed_step": 0, "pending_version": None}
+    progress = {"configuration": configuration, "completed_step": 0, "pending_version": None,
+                "completed_sessions": 0}
     extending = False
     if journal.exists():
         progress = json.loads(journal.read_text())
@@ -142,17 +143,32 @@ def run(args):
         progress["configuration"] = configuration
         persist()
 
+    completed_sessions = progress.get("completed_sessions")
+    if completed_sessions is None and not progress["completed_step"] and not progress.get("completed_version"):
+        completed_sessions = 0
+
+    def should_pause():
+        stop_version = getattr(args, "stop_after_version", None)
+        sessions = getattr(args, "max_sessions", None)
+        version = progress.get("completed_version", 0)
+        if stop_version is not None and version >= stop_version:
+            print(f"Chain paused after archiving {kernel}/{version}", flush=True)
+            return True
+        if sessions is not None:
+            if completed_sessions is None:
+                raise ValueError("legacy chain has no completed-session count; verify its history "
+                                 "and record completed_sessions before using --max-sessions")
+            if completed_sessions >= sessions:
+                print(f"Chain paused after archiving {kernel}/{version}", flush=True)
+                return True
+        return False
+
     while progress["completed_step"] < limit:
         previous = progress["completed_step"]
         if progress["pending_version"] is None:
             intent = progress.get("pending_submission")
-            if intent is None:
-                stop_version = getattr(args, "stop_after_version", None)
-                sessions = getattr(args, "max_sessions", None)
-                if (stop_version is not None and progress.get("completed_version", 0) >= stop_version
-                        or sessions is not None and progress.get("completed_sessions", 0) >= sessions):
-                    print(f"Chain paused after archiving {kernel}/{progress['completed_version']}", flush=True)
-                    return
+            if intent is None and should_pause():
+                return
             if previous == 0 and intent is None and not resume_dataset:
                 saved = Checkpoints(args.checkpoint_repo).latest(args.checkpoint_run)
                 if saved is not None:
@@ -164,6 +180,8 @@ def run(args):
             else:
                 if intent and version != intent["previous_version"]:
                     raise RuntimeError(f"{kernel}/{version} does not match the journaled submission")
+                if intent and should_pause():
+                    return
                 last_completed = progress.get("completed_version")
                 if last_completed is not None and version != last_completed:
                     raise RuntimeError(f"{kernel}/{version} is not the last archived kernel version")
@@ -182,7 +200,9 @@ def run(args):
         await_session(ref, args.workspace / f"version-{version}.log")
         progress["completed_step"] = archive(ref, args, previous, limit)
         progress["completed_version"] = version
-        progress["completed_sessions"] = progress.get("completed_sessions", 0) + 1
+        if completed_sessions is not None:
+            completed_sessions += 1
+            progress["completed_sessions"] = completed_sessions
         progress["pending_version"] = None
         persist()
     print(f"Token budget reached: {(progress['completed_step'] * batch_rows + row_offset) * length:,} tokens",
