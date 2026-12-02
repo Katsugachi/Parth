@@ -296,7 +296,8 @@ class PretrainingTest(unittest.TestCase):
                           checkpoint_seconds=180, timeout=1200, log_every=20, warmup_steps=100,
                           resume_dataset="owner/parth-checkpoint")
             journal = root / "chain.json"
-            saved = dict(configuration=config, completed_step=2, completed_version=3, pending_version=None)
+            saved = dict(configuration=config, completed_step=2, completed_version=3, pending_version=None,
+                         completed_sessions=1)
             extension = dict(config, tokens=49_152, run=["first", "second"],
                              dataset_source=["owner/first", "owner/second"], append_mounted_runs=True)
             for bad in (dict(extension, run=["second", "first"]),
@@ -312,6 +313,11 @@ class PretrainingTest(unittest.TestCase):
                     run_chain(SimpleNamespace(workspace=root, **extension))
                 self.assertEqual(json.loads(journal.read_text()), pending)
             journal.write_text(json.dumps(saved))
+            with patch("scripts.chain_kaggle_pretrain.latest_kernel") as latest_kernel:
+                run_chain(SimpleNamespace(workspace=root, max_sessions=1, **extension))
+                run_chain(SimpleNamespace(workspace=root, max_sessions=1, **config))
+                latest_kernel.assert_not_called()
+            self.assertEqual(json.loads(journal.read_text()), saved)
             args = SimpleNamespace(workspace=root, **extension)
             with (patch("scripts.chain_kaggle_pretrain.latest_kernel", return_value=(3, "COMPLETE", None)),
                   patch("scripts.chain_kaggle_pretrain.push", return_value=4) as push,

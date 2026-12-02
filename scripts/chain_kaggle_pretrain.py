@@ -116,13 +116,10 @@ def run(args):
                      and not (key == "append_mounted_runs" and not value)}
     progress = {"configuration": configuration, "completed_step": 0, "pending_version": None,
                 "completed_sessions": 0}
-    extending = False
     if journal.exists():
         progress = json.loads(journal.read_text())
-        if progress["configuration"] != configuration:
-            if not can_extend(progress, configuration):
-                raise ValueError("driver arguments do not match saved chain")
-            extending = True
+        if progress["configuration"] != configuration and not can_extend(progress, configuration):
+            raise ValueError("driver arguments do not match saved chain")
     elif resume_dataset:
         seed = Checkpoints(args.checkpoint_repo).latest(args.checkpoint_run)
         if (seed is None or seed["backend"] != args.backend or seed["batch_rows"] != batch_rows
@@ -138,10 +135,6 @@ def run(args):
         temporary = journal.with_suffix(".tmp")
         temporary.write_text(json.dumps(progress, indent=2, sort_keys=True))
         temporary.replace(journal)
-
-    if extending:
-        progress["configuration"] = configuration
-        persist()
 
     completed_sessions = progress.get("completed_sessions")
     if completed_sessions is None and not progress["completed_step"] and not progress.get("completed_version"):
@@ -189,6 +182,7 @@ def run(args):
                     raise RuntimeError(f"{kernel}/{version} is already {status}; refusing to replace it")
                 if intent is None:
                     intent = {"id": uuid4().hex, "previous_version": version}
+                    progress["configuration"] = configuration
                     progress["pending_submission"] = intent
                     persist()
                 initial_dataset = resume_dataset if last_completed is None else None
