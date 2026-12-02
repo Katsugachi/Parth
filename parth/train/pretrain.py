@@ -17,6 +17,15 @@ from .session import Session
 from .throughput import Decoder
 
 
+def appended_mounted_data(previous, current):
+    names = previous["runs"]
+    return (len(names) < len(current["runs"]) and current["runs"][:len(names)] == names
+            and previous["repo"] == current["repo"] and previous["tokenizer"] == current["tokenizer"]
+            and isinstance(previous["revision"], dict)
+            and all(name in previous["revision"] and previous["revision"][name] == current["revision"][name]
+                    for name in names))
+
+
 def prepare(args, checkpoints):
     model = Decoder(width=32, layers=1, heads=4, intermediate=64, length=256) if args.cpu_smoke else Decoder()
     meta = checkpoints.latest(args.checkpoint_run)
@@ -63,7 +72,11 @@ def prepare(args, checkpoints):
             base_identity = {"run": args.base_run, "step": args.base_step, "sha256": parent["sha256"]}
         identity.update(objective=SFT, base=base_identity)
     if meta:
-        if any(meta[key] != value for key, value in identity.items()):
+        comparison = meta
+        if (getattr(args, "append_mounted_runs", False) and args.mounted_data and not args.sft
+                and appended_mounted_data(meta["data"], identity["data"])):
+            comparison = dict(meta, data=identity["data"])
+        if any(comparison[key] != value for key, value in identity.items()):
             raise ValueError("backend, model, batch size, seed or data differs from the saved run")
         if not valid_cursor(meta):
             raise ValueError("invalid checkpoint data cursor")
@@ -114,6 +127,8 @@ def main(argv=None):
     parser.add_argument("--checkpoint-repo", default="Katsugachi/parth-ckpt")
     parser.add_argument("--checkpoint-run", required=True)
     parser.add_argument("--mounted-data", type=Path, help="Read private data mounts instead of the Hub")
+    parser.add_argument("--append-mounted-runs", action="store_true",
+                        help="Allow appending pinned Kaggle runs after the saved pretraining data")
     parser.add_argument("--local-checkpoints", type=Path, help="Write checkpoints to this local directory")
     parser.add_argument("--kaggle-resume-step", type=int, help="Require this checkpoint step in the Kaggle inputs")
     parser.add_argument("--resume-from", help="Initialize a new checkpoint run from another run's latest step")
@@ -145,6 +160,8 @@ def main(argv=None):
         parser.error("--mounted-data and --local-checkpoints must be used together")
     if args.kaggle_resume_step is not None and (args.kaggle_resume_step < 0 or not args.mounted_data):
         parser.error("--kaggle-resume-step must be nonnegative and requires Kaggle inputs")
+    if args.append_mounted_runs and (args.kaggle_resume_step is None or args.sft):
+        parser.error("--append-mounted-runs requires a mounted pretraining resume")
     if args.mounted_data and (args.resume_from or args.data_revision):
         parser.error("Kaggle mounts pin their own data and checkpoint revisions")
     if args.sft and (not args.base_run or not args.base_step or args.base_step < 1

@@ -13,6 +13,7 @@ from parth.data.sources import SOURCES, plan_files
 from parth.train.checkpoint import Checkpoints
 from parth.train.data import Batches, resolve_mounted
 from parth.train.local_checkpoint import DIRECTORY, LocalCheckpoints
+from parth.train.pretrain import prepare
 from parth.train.schedule import WSD
 from parth.train.session import Session, train
 from parth.train.throughput import Decoder
@@ -31,6 +32,32 @@ class SourceRun:
 
 
 class PretrainingTest(unittest.TestCase):
+    def test_mounted_resume_only_appends_after_identically_pinned_data(self):
+        args = SimpleNamespace(cpu_smoke=False, checkpoint_run="main", resume_from=None, data_revision=None,
+                               mounted_data=Path("/input"), run=["part-00", "part-01", "part-02"],
+                               sft=False, seed=None, backend="tpu", devices=8, batch_per_device=1,
+                               dataset="owner/data", peak_lr=None, warmup_steps=None, decay_steps=None,
+                               scratch=Path("/scratch"), append_mounted_runs=True)
+        saved = {"repo": args.dataset, "runs": args.run[:2], "tokenizer": "digest",
+                 "revision": {"part-00": "first", "part-01": "second"}}
+        meta = dict(backend="tpu", step=10, row=80, batch_rows=8, seed=17, model=vars(Decoder()),
+                    data=saved, schedule={"peak": 0.0003, "warmup": 100, "unit_rows": 2})
+        checkpoints = SimpleNamespace(latest=lambda run: meta, download=lambda meta, scratch: Path("/state"))
+        revisions = dict(saved["revision"], **{"part-02": "third"})
+        runs = [SourceRun([[0, 1]])]
+        with patch("parth.train.pretrain.resolve_mounted", return_value=(runs, revisions, (2048, "digest", 32768))):
+            session, _ = prepare(args, checkpoints)
+            self.assertEqual(session.initial["row"], 80)
+            self.assertEqual(session.identity["data"]["revision"], revisions)
+            self.assertEqual(session.schedule, WSD(0.0003, 100, unit_rows=2))
+            revisions["part-00"] = "different"
+            with self.assertRaisesRegex(ValueError, "data differs"):
+                prepare(args, checkpoints)
+            revisions["part-00"] = "first"
+            args.run = ["part-01", "part-00", "part-02"]
+            with self.assertRaisesRegex(ValueError, "data differs"):
+                prepare(args, checkpoints)
+
     def test_decoder_parameter_budget(self):
         self.assertEqual(Decoder().parameters, 138_437_376)
 

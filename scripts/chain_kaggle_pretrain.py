@@ -99,7 +99,8 @@ def run(args):
     controls = {"workspace", "stop_after_version", "max_sessions"}
     optional = {"base_run", "base_step", "base_kernel", "peak_lr", "resume_dataset"}
     configuration = {key: value for key, value in vars(args).items()
-                     if key not in controls and not (key in optional and value is None)}
+                     if key not in controls and not (key in optional and value is None)
+                     and not (key == "append_mounted_runs" and not value)}
     progress = {"configuration": configuration, "completed_step": 0, "pending_version": None}
     if journal.exists():
         progress = json.loads(journal.read_text())
@@ -175,6 +176,8 @@ def push_next(args, limit, previous, submission_id, resume_dataset=None):
                  "--log-every", str(args.log_every)]
     if not getattr(args, "resume_dataset", None):
         arguments += ["--warmup-steps", str(args.warmup_steps)]
+    if getattr(args, "append_mounted_runs", False):
+        arguments += ["--append-mounted-runs"]
     for name in args.run:
         arguments += ["--run", name]
     options = {"submission_id": submission_id}
@@ -212,6 +215,8 @@ def main():
     parser.add_argument("--resume-dataset", help="Private parth-checkpoint dataset for the first resumed session")
     parser.add_argument("--stop-after-version", type=int, help="Pause after archiving this Kaggle kernel version")
     parser.add_argument("--max-sessions", type=int, help="Pause after this many completed sessions in the workspace")
+    parser.add_argument("--append-mounted-runs", action="store_true",
+                        help="Allow appending pinned runs to an existing pretraining dataset")
     args = parser.parse_args()
     if (not 0 < args.session_seconds < args.timeout <= 32_400
             or min(args.checkpoint_seconds, args.batch_per_device, args.log_every) < 1
@@ -223,6 +228,8 @@ def main():
         parser.error("--base-kernel requires --base-run")
     if args.resume_dataset and (args.base_run or args.resume_dataset.split("/")[-1] != "parth-checkpoint"):
         parser.error("--resume-dataset requires pretraining and a private dataset named parth-checkpoint")
+    if args.append_mounted_runs and (args.base_run or not (args.workspace / "chain.json").is_file()):
+        parser.error("--append-mounted-runs requires an existing pretraining chain journal")
     if any(value is not None and value < 1 for value in (args.stop_after_version, args.max_sessions)):
         parser.error("chain pause limits must be positive")
     run(args)

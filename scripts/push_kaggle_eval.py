@@ -13,6 +13,8 @@ def main():
     parser = argparse.ArgumentParser(description="Push an Open SLM eval as a private Kaggle T4 kernel.")
     parser.add_argument("kernel", help="Kaggle owner/kernel-slug")
     parser.add_argument("checkpoint", help="Public Hugging Face checkpoint ID")
+    parser.add_argument("--checkpoint-dataset", action="store_true",
+                        help="Mount CHECKPOINT (owner/dataset) as a private HF-format Kaggle dataset")
     parser.add_argument("--limit", type=int)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--trust-remote-code", action="store_true")
@@ -49,13 +51,22 @@ with zipfile.ZipFile(io.BytesIO(base64.b64decode({payload!r}))) as archive:
     archive.extractall(root)
 subprocess.run(['nvidia-smi'], check=True)
 subprocess.run([sys.executable, '-m', 'pip', 'install', '-r', str(root / 'requirements-eval.txt')], check=True)
-subprocess.run([sys.executable, '-u', str(root / 'scripts/run_leaderboard_eval.py'), *{eval_args!r}], check=True)
+eval_args = {eval_args!r}
+if {args.checkpoint_dataset!r}:
+    slug = eval_args[0].rsplit('/', 1)[-1]
+    matches = [p.parent for p in Path('/kaggle/input').rglob('config.json')
+               if p.parent.name == slug and (p.parent / 'model.safetensors').is_file()]
+    if len(matches) != 1:
+        raise RuntimeError(f'Expected one mounted HF checkpoint for {{slug}}, found {{len(matches)}}')
+    eval_args[0] = str(matches[0])
+subprocess.run([sys.executable, '-u', str(root / 'scripts/run_leaderboard_eval.py'), *eval_args], check=True)
 """
     metadata = {
         "id": args.kernel, "title": args.kernel.split("/")[1].replace("-", " ").title(),
         "code_file": "eval_kernel.py", "language": "python", "kernel_type": "script",
         "is_private": True, "enable_gpu": True, "enable_internet": True,
-        "dataset_sources": [], "competition_sources": [], "kernel_sources": [],
+        "dataset_sources": [args.checkpoint] if args.checkpoint_dataset else [],
+        "competition_sources": [], "kernel_sources": [],
     }
     with tempfile.TemporaryDirectory(prefix="parth-kaggle-eval-") as path:
         directory = Path(path)
