@@ -13,6 +13,7 @@ from parth.data.sources import SOURCES, plan_files
 from parth.train.checkpoint import Checkpoints
 from parth.train.data import Batches, resolve_mounted
 from parth.train.local_checkpoint import DIRECTORY, LocalCheckpoints
+from parth.train.pretrain import prepare
 from parth.train.schedule import WSD
 from parth.train.session import Session, train
 from parth.train.throughput import Decoder
@@ -31,6 +32,32 @@ class SourceRun:
 
 
 class PretrainingTest(unittest.TestCase):
+    def test_mounted_resume_only_appends_after_identically_pinned_data(self):
+        args = SimpleNamespace(cpu_smoke=False, checkpoint_run="main", resume_from=None, data_revision=None,
+                               mounted_data=Path("/input"), run=["part-00", "part-01", "part-02"],
+                               sft=False, seed=None, backend="tpu", devices=8, batch_per_device=1,
+                               dataset="owner/data", peak_lr=None, warmup_steps=None, decay_steps=None,
+                               scratch=Path("/scratch"), append_mounted_runs=True)
+        saved = {"repo": args.dataset, "runs": args.run[:2], "tokenizer": "digest",
+                 "revision": {"part-00": "first", "part-01": "second"}}
+        meta = dict(backend="tpu", step=10, row=80, batch_rows=8, seed=17, model=vars(Decoder()),
+                    data=saved, schedule={"peak": 0.0003, "warmup": 100, "unit_rows": 2})
+        checkpoints = SimpleNamespace(latest=lambda run: meta, download=lambda meta, scratch: Path("/state"))
+        revisions = dict(saved["revision"], **{"part-02": "third"})
+        runs = [SourceRun([[0, 1]])]
+        with patch("parth.train.pretrain.resolve_mounted", return_value=(runs, revisions, (2048, "digest", 32768))):
+            session, _ = prepare(args, checkpoints)
+            self.assertEqual(session.initial["row"], 80)
+            self.assertEqual(session.identity["data"]["revision"], revisions)
+            self.assertEqual(session.schedule, WSD(0.0003, 100, unit_rows=2))
+            revisions["part-00"] = "different"
+            with self.assertRaisesRegex(ValueError, "data differs"):
+                prepare(args, checkpoints)
+            revisions["part-00"] = "first"
+            args.run = ["part-01", "part-00", "part-02"]
+            with self.assertRaisesRegex(ValueError, "data differs"):
+                prepare(args, checkpoints)
+
     def test_decoder_parameter_budget(self):
         self.assertEqual(Decoder().parameters, 138_437_376)
 
@@ -242,6 +269,152 @@ class PretrainingTest(unittest.TestCase):
                   patch("scripts.chain_kaggle_pretrain.archive", return_value=3)):
                 checkpoints.return_value.latest.return_value = {"step": 2}
                 with self.assertRaisesRegex(ValueError, "existing checkpoint run"):
+                    run_chain(args)
+                push.assert_not_called()
+
+    def test_chain_archives_pending_version_and_pauses_without_pushing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = dict(backend="cuda", tokens=16_384, batch_per_device=1)
+            journal = root / "chain.json"
+            journal.write_text(json.dumps(dict(configuration=config, completed_step=1, pending_version=6)))
+            args = SimpleNamespace(workspace=root, stop_after_version=6, **config)
+            with (patch("scripts.chain_kaggle_pretrain.push") as push,
+                  patch("scripts.chain_kaggle_pretrain.await_session"),
+                  patch("scripts.chain_kaggle_pretrain.archive", return_value=2) as archive):
+                run_chain(args)
+                run_chain(args)
+                archive.assert_called_once_with("katsugachi/parth-t4-pretrain-pilot/6", args, 1, 4)
+                push.assert_not_called()
+            self.assertIsNone(json.loads(journal.read_text())["pending_version"])
+
+    def test_chain_extends_an_idle_journal_and_resumes_from_the_last_archive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = dict(backend="tpu", tokens=32_768, run=["first"], dataset_source=["owner/first"],
+                          batch_per_device=1, checkpoint_run="main", session_seconds=320,
+                          checkpoint_seconds=180, timeout=1200, log_every=20, warmup_steps=100,
+                          resume_dataset="owner/parth-checkpoint")
+            journal = root / "chain.json"
+            saved = dict(configuration=config, completed_step=2, completed_version=3, pending_version=None,
+                         completed_sessions=1)
+            extension = dict(config, tokens=49_152, run=["first", "second"],
+                             dataset_source=["owner/first", "owner/second"], append_mounted_runs=True)
+            for bad in (dict(extension, run=["second", "first"]),
+                        dict(extension, dataset_source=["owner/other", "owner/second"]),
+                        dict(extension, checkpoint_run="other")):
+                journal.write_text(json.dumps(saved))
+                with self.assertRaisesRegex(ValueError, "arguments do not match"):
+                    run_chain(SimpleNamespace(workspace=root, **bad))
+                self.assertEqual(json.loads(journal.read_text()), saved)
+            for pending in (dict(saved, pending_version=4), dict(saved, pending_submission={"id": "old"})):
+                journal.write_text(json.dumps(pending))
+                with self.assertRaisesRegex(ValueError, "arguments do not match"):
+                    run_chain(SimpleNamespace(workspace=root, **extension))
+                self.assertEqual(json.loads(journal.read_text()), pending)
+            journal.write_text(json.dumps(saved))
+            with patch("scripts.chain_kaggle_pretrain.latest_kernel") as latest_kernel:
+                run_chain(SimpleNamespace(workspace=root, max_sessions=1, **extension))
+                run_chain(SimpleNamespace(workspace=root, max_sessions=1, **config))
+                latest_kernel.assert_not_called()
+            self.assertEqual(json.loads(journal.read_text()), saved)
+            args = SimpleNamespace(workspace=root, **extension)
+            with (patch("scripts.chain_kaggle_pretrain.latest_kernel", return_value=(3, "COMPLETE", None)),
+                  patch("scripts.chain_kaggle_pretrain.push", return_value=4) as push,
+                  patch("scripts.chain_kaggle_pretrain.await_session"),
+                  patch("scripts.chain_kaggle_pretrain.archive", return_value=3)):
+                run_chain(args)
+                run_chain(args)
+            push.assert_called_once()
+            self.assertEqual(push.call_args.args[-1], 2)
+            self.assertIn("--append-mounted-runs", push.call_args.args[2])
+            self.assertEqual(json.loads(journal.read_text())["configuration"], extension)
+
+    def test_tpu_chain_seeds_once_from_dataset_then_resumes_from_kernel_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = SimpleNamespace(
+                workspace=Path(directory), backend="tpu", tokens=65_536, run=["main"],
+                dataset_source=["owner/main"], checkpoint_run="migration", checkpoint_repo="owner/checkpoints",
+                session_seconds=320, checkpoint_seconds=180, timeout=1200, batch_per_device=1,
+                log_every=20, warmup_steps=100, resume_dataset="owner/parth-checkpoint", max_sessions=2)
+            with (patch("scripts.chain_kaggle_pretrain.push", side_effect=[2, 3]) as push,
+                  patch("scripts.chain_kaggle_pretrain.Checkpoints") as checkpoints,
+                  patch("scripts.chain_kaggle_pretrain.latest_kernel", side_effect=[
+                      (1, "COMPLETE", None), (2, "COMPLETE", None)]),
+                  patch("scripts.chain_kaggle_pretrain.await_session"),
+                  patch("scripts.chain_kaggle_pretrain.archive", side_effect=[1, 2]) as archive):
+                checkpoints.return_value.latest.return_value = {
+                    "backend": "tpu", "batch_rows": 8, "step": 0, "row": 6, "row_offset": 6,
+                    "optimizer_step_offset": 3, "data": {"runs": ["main"]},
+                }
+                run_chain(args)
+                run_chain(args)
+            first, second = push.call_args_list
+            self.assertEqual((first.args[-1], second.args[-1]), (0, 1))
+            self.assertEqual(first.kwargs["resume_dataset"], "owner/parth-checkpoint")
+            self.assertNotIn("resume_dataset", second.kwargs)
+            self.assertTrue(all("--warmup-steps" not in call.args[2] for call in (first, second)))
+            self.assertEqual([call.args[3] for call in archive.call_args_list], [3, 3])
+            progress = json.loads((args.workspace / "chain.json").read_text())
+            self.assertEqual((progress["completed_step"], progress["completed_sessions"]), (2, 2))
+
+    def test_legacy_seeded_chain_recovers_first_submission_under_a_session_cap(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = dict(backend="tpu", tokens=65_536, run=["main"], dataset_source=["owner/main"],
+                          batch_per_device=1, checkpoint_run="migration", session_seconds=320,
+                          checkpoint_seconds=180, timeout=1200, log_every=20, warmup_steps=100,
+                          resume_dataset="owner/parth-checkpoint")
+            args = SimpleNamespace(workspace=root, max_sessions=1, **config)
+            journal = root / "chain.json"
+            saved = dict(configuration=config, completed_step=2, row_offset=0, pending_version=None,
+                         pending_submission={"id": "seeded", "previous_version": 1})
+            for accepted in (False, True):
+                with self.subTest(accepted=accepted):
+                    journal.write_text(json.dumps(saved))
+                    latest = (2, "COMPLETE", "seeded") if accepted else (1, "COMPLETE", None)
+                    with (patch("scripts.chain_kaggle_pretrain.latest_kernel", return_value=latest),
+                          patch("scripts.chain_kaggle_pretrain.push", return_value=2) as push,
+                          patch("scripts.chain_kaggle_pretrain.await_session"),
+                          patch("scripts.chain_kaggle_pretrain.archive", return_value=3) as archive):
+                        run_chain(args)
+                        run_chain(args)
+                        archive.assert_called_once_with("katsugachi/parth-pretrain-tpu/2", args, 2, 4)
+                        if accepted:
+                            push.assert_not_called()
+                        else:
+                            push.assert_called_once()
+                            self.assertEqual(push.call_args.args[-1], 2)
+                            self.assertEqual(push.call_args.kwargs["resume_dataset"], config["resume_dataset"])
+                    self.assertEqual(json.loads(journal.read_text())["completed_sessions"], 1)
+
+    def test_legacy_chain_does_not_assume_zero_completed_sessions_under_a_cap(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = dict(backend="cuda", tokens=16_384, batch_per_device=1)
+            journal = root / "chain.json"
+            archived = dict(configuration=config, completed_step=1, completed_version=6, pending_version=None)
+            args = SimpleNamespace(workspace=root, max_sessions=2, **config)
+            for pending in (None, 7):
+                with self.subTest(pending=pending):
+                    journal.write_text(json.dumps(dict(archived, pending_version=pending)))
+                    with (patch("scripts.chain_kaggle_pretrain.latest_kernel") as latest_kernel,
+                          patch("scripts.chain_kaggle_pretrain.push") as push,
+                          patch("scripts.chain_kaggle_pretrain.await_session"),
+                          patch("scripts.chain_kaggle_pretrain.archive", return_value=2) as archive):
+                        with self.assertRaisesRegex(ValueError, "legacy chain has no completed-session count"):
+                            run_chain(args)
+                        latest_kernel.assert_not_called()
+                        push.assert_not_called()
+                        self.assertEqual(archive.call_count, int(pending is not None))
+                    progress = json.loads(journal.read_text())
+                    self.assertIsNone(progress["pending_version"])
+                    self.assertNotIn("completed_sessions", progress)
+            intent = {"id": "not-yet-accepted", "previous_version": 6}
+            journal.write_text(json.dumps(dict(archived, pending_submission=intent)))
+            with (patch("scripts.chain_kaggle_pretrain.latest_kernel", return_value=(6, "COMPLETE", None)),
+                  patch("scripts.chain_kaggle_pretrain.push") as push):
+                with self.assertRaisesRegex(ValueError, "legacy chain has no completed-session count"):
                     run_chain(args)
                 push.assert_not_called()
 

@@ -149,6 +149,27 @@ the chain; the last archived checkpoint is still available on HF.
 A fresh workspace requires a new `--checkpoint-run` name. To continue an
 existing run, keep its original workspace and journal.
 
+When no session or submission is pending, resume pretraining on a larger
+budget with `--append-mounted-runs`. Keep the original ordered runs and
+dataset sources first, append new ones at the end, and increase `--tokens`.
+The trainer verifies that the original mounts still have their saved revisions.
+
+Use `--stop-after-version N` to archive an already submitted session without
+launching its successor. Use `--max-sessions N` to cap the number of sessions
+completed in the workspace; set it and `--timeout` together to stay within
+your remaining accelerator quota. Both controls can change on restart.
+If an older journal has already archived a session but lacks
+`completed_sessions`, verify its archive history and record the total in the
+journal before starting another session with `--max-sessions`.
+
+For a TPU cutover, archive the converted checkpoint in a new checkpoint run
+and mirror the identical `latest.json` (with a local state filename) and
+`.npz` at the root of a private Kaggle dataset named `parth-checkpoint`.
+Start a fresh TPU workspace with `--checkpoint-run` set to that converted run,
+`--resume-dataset OWNER/parth-checkpoint`, and the same token runs and mirrors.
+Only the first session mounts the checkpoint dataset; later sessions mount
+the previous output. Warmup is inherited from the converted schedule.
+
 ### Direct HF streaming
 
 Install `requirements-train.txt` on a CUDA PyTorch or TPU JAX machine with
