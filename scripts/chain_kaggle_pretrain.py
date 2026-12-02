@@ -86,6 +86,19 @@ def archive(ref, args, previous, limit):
         return meta["step"]
 
 
+def can_extend(progress, configuration):
+    previous = progress["configuration"]
+    if (not configuration.get("append_mounted_runs") or configuration.get("base_run")
+            or not progress.get("completed_version") or progress["pending_version"] is not None
+            or progress.get("pending_submission") or configuration["tokens"] <= previous["tokens"]):
+        return False
+    for key in ("run", "dataset_source"):
+        if configuration[key][:len(previous[key])] != previous[key]:
+            return False
+    return configuration == dict(previous, append_mounted_runs=True, tokens=configuration["tokens"],
+                                 run=configuration["run"], dataset_source=configuration["dataset_source"])
+
+
 def run(args):
     sft = bool(getattr(args, "base_run", None))
     if sft and not getattr(args, "base_kernel", None):
@@ -102,10 +115,13 @@ def run(args):
                      if key not in controls and not (key in optional and value is None)
                      and not (key == "append_mounted_runs" and not value)}
     progress = {"configuration": configuration, "completed_step": 0, "pending_version": None}
+    extending = False
     if journal.exists():
         progress = json.loads(journal.read_text())
         if progress["configuration"] != configuration:
-            raise ValueError("driver arguments do not match saved chain")
+            if not can_extend(progress, configuration):
+                raise ValueError("driver arguments do not match saved chain")
+            extending = True
     elif resume_dataset:
         seed = Checkpoints(args.checkpoint_repo).latest(args.checkpoint_run)
         if (seed is None or seed["backend"] != args.backend or seed["batch_rows"] != batch_rows
@@ -121,6 +137,10 @@ def run(args):
         temporary = journal.with_suffix(".tmp")
         temporary.write_text(json.dumps(progress, indent=2, sort_keys=True))
         temporary.replace(journal)
+
+    if extending:
+        progress["configuration"] = configuration
+        persist()
 
     while progress["completed_step"] < limit:
         previous = progress["completed_step"]

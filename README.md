@@ -149,6 +149,11 @@ the chain; the last archived checkpoint is still available on HF.
 A fresh workspace requires a new `--checkpoint-run` name. To continue an
 existing run, keep its original workspace and journal.
 
+When no session or submission is pending, resume pretraining on a larger
+budget with `--append-mounted-runs`. Keep the original ordered runs and
+dataset sources first, append new ones at the end, and increase `--tokens`.
+The trainer verifies that the original mounts still have their saved revisions.
+
 Use `--stop-after-version N` to archive an already submitted session without
 launching its successor. Use `--max-sessions N` to cap the number of sessions
 completed in the workspace; set it and `--timeout` together to stay within

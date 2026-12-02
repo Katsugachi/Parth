@@ -288,6 +288,42 @@ class PretrainingTest(unittest.TestCase):
                 push.assert_not_called()
             self.assertIsNone(json.loads(journal.read_text())["pending_version"])
 
+    def test_chain_extends_an_idle_journal_and_resumes_from_the_last_archive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = dict(backend="tpu", tokens=32_768, run=["first"], dataset_source=["owner/first"],
+                          batch_per_device=1, checkpoint_run="main", session_seconds=320,
+                          checkpoint_seconds=180, timeout=1200, log_every=20, warmup_steps=100,
+                          resume_dataset="owner/parth-checkpoint")
+            journal = root / "chain.json"
+            saved = dict(configuration=config, completed_step=2, completed_version=3, pending_version=None)
+            extension = dict(config, tokens=49_152, run=["first", "second"],
+                             dataset_source=["owner/first", "owner/second"], append_mounted_runs=True)
+            for bad in (dict(extension, run=["second", "first"]),
+                        dict(extension, dataset_source=["owner/other", "owner/second"]),
+                        dict(extension, checkpoint_run="other")):
+                journal.write_text(json.dumps(saved))
+                with self.assertRaisesRegex(ValueError, "arguments do not match"):
+                    run_chain(SimpleNamespace(workspace=root, **bad))
+                self.assertEqual(json.loads(journal.read_text()), saved)
+            for pending in (dict(saved, pending_version=4), dict(saved, pending_submission={"id": "old"})):
+                journal.write_text(json.dumps(pending))
+                with self.assertRaisesRegex(ValueError, "arguments do not match"):
+                    run_chain(SimpleNamespace(workspace=root, **extension))
+                self.assertEqual(json.loads(journal.read_text()), pending)
+            journal.write_text(json.dumps(saved))
+            args = SimpleNamespace(workspace=root, **extension)
+            with (patch("scripts.chain_kaggle_pretrain.latest_kernel", return_value=(3, "COMPLETE", None)),
+                  patch("scripts.chain_kaggle_pretrain.push", return_value=4) as push,
+                  patch("scripts.chain_kaggle_pretrain.await_session"),
+                  patch("scripts.chain_kaggle_pretrain.archive", return_value=3)):
+                run_chain(args)
+                run_chain(args)
+            push.assert_called_once()
+            self.assertEqual(push.call_args.args[-1], 2)
+            self.assertIn("--append-mounted-runs", push.call_args.args[2])
+            self.assertEqual(json.loads(journal.read_text())["configuration"], extension)
+
     def test_tpu_chain_seeds_once_from_dataset_then_resumes_from_kernel_output(self):
         with tempfile.TemporaryDirectory() as directory:
             args = SimpleNamespace(
