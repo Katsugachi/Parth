@@ -64,9 +64,12 @@ def prepare(args, checkpoints):
         else:
             from .local_checkpoint import LocalCheckpoints
 
-            store = (LocalCheckpoints(args.local_checkpoints, args.mounted_data, args.base_step)
-                     if args.mounted_data else checkpoints)
-            parent = store.latest(args.base_run)
+            if args.mounted_data:
+                store = LocalCheckpoints(args.local_checkpoints, args.mounted_data, args.base_step)
+                parent = store.latest_mounted(base_run)
+            else:
+                store = checkpoints
+                parent = store.latest(base_run)
             if (not parent or parent["step"] != args.base_step or parent["backend"] != args.backend
                     or parent["model"] != asdict(model) or parent["data"]["tokenizer"] != tokenizer
                     or parent.get("objective") is not None):
