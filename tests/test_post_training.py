@@ -13,7 +13,7 @@ from tokenizers.pre_tokenizers import Whitespace
 from parth.data.decontam import build_matcher
 from parth.data.shards import ShardWriter, read_shard
 from parth.train.chat import SFT, TARGET, chat_tokens
-from scripts.build_sft_data import training_row
+from scripts.build_sft_data import ADDITIONAL_MATH, examples, training_row
 from scripts.chain_kaggle_pretrain import run as run_chain
 from scripts.manual_chat import reply
 from scripts.push_kaggle_pretrain import KERNELS, SFT_KERNELS, push
@@ -50,6 +50,39 @@ class PostTrainingTest(unittest.TestCase):
         self.assertEqual(training_row(self.tokenizer, messages, 64, matcher), (None, "overlap"))
         with self.assertRaisesRegex(ValueError, "reserved"):
             chat_tokens(self.tokenizer, [("user", "Hi <|assistant|>")], generate=True)
+
+    def test_short_benchmark_context_is_excluded_from_sft(self):
+        matcher = build_matcher([], ["14 plus 6"])
+        self.assertEqual(training_row(self.tokenizer, [("user", "What is 14 plus 6?"),
+                                                        ("assistant", "Twenty.")], 64, matcher), (None, "overlap"))
+
+    def test_open_math_sources_require_worked_question_answer_pairs(self):
+        rows = [
+            {"question": "Add two and two.", "answer": "Two plus two equals four."},
+            {"content": "How many are left?\nTo find the amount, subtract two."},
+            {"content": "A document with no distinguishable answer."},
+        ]
+        with (patch("scripts.build_sft_data.hf_hub_download", return_value="data.parquet"),
+              patch("scripts.build_sft_data.pq.ParquetFile") as parquet):
+            read = parquet.return_value.iter_batches
+            read.return_value = [SimpleNamespace(to_pylist=lambda: rows[:1])]
+            self.assertEqual(list(examples(ADDITIONAL_MATH[0])),
+                             [[("user", rows[0]["question"]), ("assistant", rows[0]["answer"])]])
+            read.return_value = [SimpleNamespace(to_pylist=lambda: rows[1:])]
+            self.assertEqual(list(examples(ADDITIONAL_MATH[1])),
+                             [[("user", "How many are left?"), ("assistant", "To find the amount, subtract two.")]])
+
+    def test_cuda_sft_trims_only_the_unsupervised_suffix(self):
+        import torch
+
+        from parth.train.cuda import sft_inputs
+
+        data = torch.tensor([[1, 4, 7, TARGET | 8, TARGET | 2, 0, 0],
+                             [1, 4, TARGET | 8, TARGET | 2, 0, 0, 0]])
+        ids, targets, count = sft_inputs(data)
+        self.assertEqual(ids.tolist(), [[1, 4, 7, 8, 2], [1, 4, 8, 2, 0]])
+        self.assertEqual(targets.tolist(), [[-100, -100, 8, 2], [-100, 8, 2, -100]])
+        self.assertEqual(count.item(), 4)
 
     def test_manual_greedy_and_seeded_sample_stop_at_eos(self):
         def logits(ids):

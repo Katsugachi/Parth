@@ -52,6 +52,14 @@ class CausalLM(nn.Module):
         return F.linear(norm(self.final_norm, x[:, -1:] if last_only else x), self.embed.weight)
 
 
+def sft_inputs(data):
+    supervised = data[:, 1:] >= TARGET
+    end = (supervised * torch.arange(1, data.shape[1], device=data.device)).max().item()
+    ids = data[:, :end + 1] & (TARGET - 1)
+    mask = supervised[:, :end]
+    return ids, ids[:, 1:].masked_fill(~mask, -100), mask.sum()
+
+
 class CudaDriver:
     def __init__(self, rank, args, session):
         self.rank = rank
@@ -92,13 +100,11 @@ class CudaDriver:
             self.data.copy_(torch.from_numpy(batch.astype("int64")).view_as(self.data))
         dist.broadcast(self.data, src=0)
         data = self.data[self.rank]
-        ids = data & (TARGET - 1) if self.sft else data
-        targets = ids[:, 1:]
         if self.sft:
-            mask = data[:, 1:] >= TARGET
-            targets = targets.masked_fill(~mask, -100)
-            count = mask.sum()
+            ids, targets, count = sft_inputs(data)
             dist.all_reduce(count)
+        else:
+            ids, targets = data, data[:, 1:]
         self.optimizer.param_groups[0]["lr"] = lr
         for _ in range(8):
             self.optimizer.zero_grad(set_to_none=True)
