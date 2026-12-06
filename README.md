@@ -232,6 +232,41 @@ for `--batch-rows 8`). Leave the trainer's schedule overrides unset to use the
 converted schedule. Subsequent sessions must match the converted global batch.
 The converter does not publish or replace an existing checkpoint run.
 
+## Continued pretraining on teacher text
+
+Use a regular next-token loss on published Mixtral-8x7B-Instruct-v0.1 text
+from Cosmopedia (OpenStax and WikiHow prose; 55% of tokens), with
+Ultra-FineWeb replay (35%) and UltraData-Math L1 web text (10%). This uses
+Parth's tokenizer throughout; it uses no teacher weights or logits and
+does not source from quiz or benchmark datasets. The builder rejects
+recognizable quiz formatting and applies the pinned benchmark n-gram filter.
+It cannot check the leaderboard's private ArithMark-4 set.
+
+[The board's distillation clarification](https://huggingface.co/spaces/AxiomicLabs/Open_SLM_Leaderboard/discussions/341)
+allows teacher-generated text subject to its data and generalization rules.
+The student is Parth's own from-scratch, 138.4M-parameter checkpoint, not a
+merge. A submission still requires open weights and independent evaluation.
+
+For a 16.8M-token T4 pilot, mount the checksum-verified CUDA conversion of
+`Katsugachi/parth-ckpt@1afcde1` (step 1,831,054) under
+`WORK/mount/base/parth-checkpoint`. Set `WORK` to a new local workspace and
+`TOKENIZER` to the pinned tokenizer from that checkpoint's data run:
+
+```sh
+python -m scripts.build_distillation_data --tokenizer "$TOKENIZER" \
+  --output "$WORK/mount/distill-16m" --run distill-16m
+python -m parth.train.pretrain cuda --mounted-data "$WORK/mount" \
+  --local-checkpoints "$WORK/checkpoint" --run distill-16m \
+  --checkpoint-run parth-distill-16m --base-run tpu-main-30b-native \
+  --base-step 1831054 --devices 1 --batch-per-device 2 --peak-lr 2e-5 \
+  --warmup-steps 200 --max-steps 4096
+```
+
+`--base-run` initializes only the weights; the optimizer, schedule and
+data cursor start fresh. Omit `--sft` for full next-token training.
+The manifest records the source revisions, filter counts, teacher and actual
+token mixture. Keep the base mount unchanged; save each experiment separately.
+
 ## Post-training and manual chat
 
 Use the tokenizer from the base checkpoint's pinned data run. The SFT builder
