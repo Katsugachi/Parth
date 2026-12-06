@@ -88,6 +88,37 @@ class PretrainingTest(unittest.TestCase):
             self.assertIsNone(resumed.base)
             self.assertEqual(resumed.state, Path("trained-weights"))
 
+    def test_local_continue_pretraining_prefers_its_saved_output_to_base_initialization(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            mount = root / "mount"
+            output = root / "output"
+            state = root / "weights.pt"
+            state.write_bytes(b"base weights")
+            LocalCheckpoints(mount / "base" / DIRECTORY).save("base", dict(
+                backend="cuda", step=10, row=10, loss=2.0, model=vars(Decoder()), data={"tokenizer": "digest"},
+            ), state)
+            args = SimpleNamespace(cpu_smoke=False, checkpoint_run="distill", resume_from=None,
+                                   data_revision=None, mounted_data=mount, local_checkpoints=output,
+                                   run=["teacher"], sft=False, seed=None, backend="cuda", devices=1,
+                                   batch_per_device=1, dataset="owner/data", peak_lr=None, warmup_steps=None,
+                                   decay_steps=None, scratch=root, base_run="base", base_step=10)
+            store = LocalCheckpoints(output)
+            with patch("parth.train.pretrain.resolve_mounted", return_value=(
+                    [SourceRun([[0, 1]])], {"teacher": "revision"}, (2048, "digest", 32768))):
+                first, _ = prepare(args, store)
+                self.assertEqual(first.base.read_bytes(), b"base weights")
+                state.write_bytes(b"step four weights and optimizer")
+                store.save("distill", dict(first.identity, step=4, row=4, loss=1.0,
+                                           schedule=vars(first.schedule)), state)
+                resumed, _ = prepare(args, LocalCheckpoints(output, mount, expected_step=2))
+                self.assertIsNone(resumed.base)
+                self.assertEqual(resumed.initial["step"], 4)
+                self.assertEqual(resumed.initial["row"], 4)
+                self.assertEqual(resumed.state.read_bytes(), b"step four weights and optimizer")
+                with self.assertRaisesRegex(ValueError, "output checkpoint does not match"):
+                    LocalCheckpoints(output).latest("another-run")
+
     def test_disjoint_file_partitions_exclude_pilot(self):
         def tree(repo, directory, **kwargs):
             spec = next(s for s in SOURCES if s.repo == repo and s.directory == directory)
