@@ -35,14 +35,26 @@ class LocalCheckpoints:
 
     def latest(self, run):
         run_prefix(run)
+        if (self.output / POINTER).exists():
+            meta, state = read_checkpoint(self.output)
+            if meta["checkpoint_run"] != run:
+                raise ValueError("output checkpoint does not match the expected run")
+            if self.expected_step is None or meta["step"] >= self.expected_step:
+                self.state = state
+                return meta
+        return self.latest_mounted(run)
+
+    def latest_mounted(self, run):
+        run_prefix(run)
         if self.input_root is None:
             return None
         matches = [path.parent for path in self.input_root.rglob(f"{DIRECTORY}/{POINTER}")]
         if len(matches) != 1:
             raise ValueError(f"expected exactly one Kaggle input checkpoint, found {len(matches)}")
-        meta, self.state = read_checkpoint(matches[0])
+        meta, state = read_checkpoint(matches[0])
         if meta["checkpoint_run"] != run or (self.expected_step is not None and meta["step"] != self.expected_step):
             raise ValueError("mounted checkpoint does not match the expected run or step")
+        self.state = state
         return meta
 
     def download(self, meta, directory):

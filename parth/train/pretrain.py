@@ -37,6 +37,8 @@ def prepare(args, checkpoints):
             raise ValueError(f"no checkpoint in {args.resume_from}")
     if meta and args.data_revision and args.data_revision != meta["data"]["revision"]:
         raise ValueError("data revision does not match checkpoint")
+    if meta and meta.get("objective") != (SFT if args.sft else None):
+        raise ValueError("training objective differs from the saved run")
     revision = meta["data"]["revision"] if meta else args.data_revision
     if args.mounted_data:
         runs, revision, (length, tokenizer, vocab) = resolve_mounted(args.mounted_data, args.run)
@@ -53,24 +55,30 @@ def prepare(args, checkpoints):
         "data": {"repo": args.dataset, "runs": args.run, "revision": revision, "tokenizer": tokenizer},
     }
     base = None
-    if args.sft:
+    base_run = getattr(args, "base_run", None)
+    if args.sft or base_run or (meta and "base" in meta):
         if meta:
             base_identity = meta["base"]
-            if args.base_run and (base_identity["run"], base_identity["step"]) != (args.base_run, args.base_step):
-                raise ValueError("base checkpoint differs from the saved SFT run")
+            if base_run and (base_identity["run"], base_identity["step"]) != (base_run, args.base_step):
+                raise ValueError("base checkpoint differs from the saved training run")
         else:
             from .local_checkpoint import LocalCheckpoints
 
-            store = (LocalCheckpoints(args.local_checkpoints, args.mounted_data, args.base_step)
-                     if args.mounted_data else checkpoints)
-            parent = store.latest(args.base_run)
+            if args.mounted_data:
+                store = LocalCheckpoints(args.local_checkpoints, args.mounted_data, args.base_step)
+                parent = store.latest_mounted(base_run)
+            else:
+                store = checkpoints
+                parent = store.latest(base_run)
             if (not parent or parent["step"] != args.base_step or parent["backend"] != args.backend
                     or parent["model"] != asdict(model) or parent["data"]["tokenizer"] != tokenizer
-                    or "base" in parent):
+                    or parent.get("objective") is not None):
                 raise ValueError("expected the pinned base checkpoint with matching model, backend and tokenizer")
             base = store.download(parent, args.scratch)
             base_identity = {"run": args.base_run, "step": args.base_step, "sha256": parent["sha256"]}
-        identity.update(objective=SFT, base=base_identity)
+        identity["base"] = base_identity
+    if args.sft:
+        identity["objective"] = SFT
     if meta:
         comparison = meta
         if (getattr(args, "append_mounted_runs", False) and args.mounted_data and not args.sft
@@ -88,7 +96,7 @@ def prepare(args, checkpoints):
                     and args.warmup_steps * batch_rows != schedule.warmup * (schedule.unit_rows or batch_rows))):
             raise ValueError("cannot change peak LR or warmup when resuming")
     else:
-        schedule = WSD(peak=args.peak_lr if args.peak_lr is not None else (2e-5 if args.sft else 3e-4),
+        schedule = WSD(peak=args.peak_lr if args.peak_lr is not None else (2e-5 if base else 3e-4),
                        warmup=args.warmup_steps if args.warmup_steps is not None else 100)
     if args.decay_steps is not None:
         if schedule.decay_start is None:
@@ -133,8 +141,8 @@ def main(argv=None):
     parser.add_argument("--kaggle-resume-step", type=int, help="Require this checkpoint step in the Kaggle inputs")
     parser.add_argument("--resume-from", help="Initialize a new checkpoint run from another run's latest step")
     parser.add_argument("--sft", action="store_true", help="Train only on assistant targets")
-    parser.add_argument("--base-run", help="Pretraining checkpoint run to initialize SFT weights")
-    parser.add_argument("--base-step", type=int, help="Required step of the SFT base checkpoint")
+    parser.add_argument("--base-run", help="Initialize weights from a pretraining run with a fresh optimizer and data cursor")
+    parser.add_argument("--base-step", type=int, help="Required step of the base checkpoint")
     parser.add_argument("--cpu-smoke", action="store_true", help="Use the tiny JAX CPU validation model only")
     parser.add_argument("--devices", type=int, help="Required local device count (TPU: 8, CUDA: 2)")
     parser.add_argument("--batch-per-device", type=int, default=1)
@@ -164,11 +172,10 @@ def main(argv=None):
         parser.error("--append-mounted-runs requires a mounted pretraining resume")
     if args.mounted_data and (args.resume_from or args.data_revision):
         parser.error("Kaggle mounts pin their own data and checkpoint revisions")
-    if args.sft and (not args.base_run or not args.base_step or args.base_step < 1
-                     or args.resume_from or args.base_run == args.checkpoint_run):
-        parser.error("SFT requires a distinct --base-run with a positive --base-step")
-    if not args.sft and (args.base_run or args.base_step is not None):
-        parser.error("--base-run and --base-step require --sft")
+    if (args.sft or args.base_run or args.base_step is not None) and (
+            not args.base_run or not args.base_step or args.base_step < 1
+            or args.resume_from or args.base_run == args.checkpoint_run):
+        parser.error("base initialization requires a distinct --base-run with a positive --base-step")
     if args.cpu_smoke and (args.backend != "tpu" or not args.mounted_data):
         parser.error("--cpu-smoke requires JAX and local mounted test data")
     args.deadline = start + args.max_seconds

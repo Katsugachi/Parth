@@ -61,6 +61,64 @@ class PretrainingTest(unittest.TestCase):
     def test_decoder_parameter_budget(self):
         self.assertEqual(Decoder().parameters, 138_437_376)
 
+    def test_continue_pretraining_with_new_data_preserves_base_identity(self):
+        args = SimpleNamespace(cpu_smoke=False, checkpoint_run="distill", resume_from=None,
+                               data_revision=None, mounted_data=None, run=["teacher"], sft=False,
+                               seed=None, backend="cuda", devices=1, batch_per_device=1, dataset="owner/data",
+                               peak_lr=None, warmup_steps=None, decay_steps=None, scratch=Path("/scratch"),
+                               base_run="base", base_step=1831054)
+        parent = dict(step=args.base_step, backend="cuda", model=vars(Decoder()), sha256="base-weights",
+                      data={"tokenizer": "digest", "revision": "old-corpus"})
+        records = {"base": parent}
+        checkpoints = SimpleNamespace(latest=records.get, download=lambda meta, scratch: Path(meta["sha256"]))
+        with patch("parth.train.pretrain.resolve_runs", return_value=(
+                [SourceRun([[0, 1]])], "teacher-corpus", (2048, "digest", 32768))):
+            session, _ = prepare(args, checkpoints)
+            self.assertIsNone(session.initial)
+            self.assertIsNone(session.state)
+            self.assertEqual(session.base, Path("base-weights"))
+            self.assertEqual(session.identity["base"], {"run": "base", "step": 1831054, "sha256": "base-weights"})
+            self.assertEqual(session.identity["data"]["revision"], "teacher-corpus")
+            self.assertNotIn("objective", session.identity)
+            records["distill"] = dict(session.identity, step=1, row=1, schedule=vars(session.schedule),
+                                      sha256="trained-weights")
+            args.base_run = args.base_step = None
+            resumed, _ = prepare(args, checkpoints)
+            self.assertEqual(resumed.identity, session.identity)
+            self.assertIsNone(resumed.base)
+            self.assertEqual(resumed.state, Path("trained-weights"))
+
+    def test_local_continue_pretraining_prefers_its_saved_output_to_base_initialization(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            mount = root / "mount"
+            output = root / "output"
+            state = root / "weights.pt"
+            state.write_bytes(b"base weights")
+            LocalCheckpoints(mount / "base" / DIRECTORY).save("base", dict(
+                backend="cuda", step=10, row=10, loss=2.0, model=vars(Decoder()), data={"tokenizer": "digest"},
+            ), state)
+            args = SimpleNamespace(cpu_smoke=False, checkpoint_run="distill", resume_from=None,
+                                   data_revision=None, mounted_data=mount, local_checkpoints=output,
+                                   run=["teacher"], sft=False, seed=None, backend="cuda", devices=1,
+                                   batch_per_device=1, dataset="owner/data", peak_lr=None, warmup_steps=None,
+                                   decay_steps=None, scratch=root, base_run="base", base_step=10)
+            store = LocalCheckpoints(output)
+            with patch("parth.train.pretrain.resolve_mounted", return_value=(
+                    [SourceRun([[0, 1]])], {"teacher": "revision"}, (2048, "digest", 32768))):
+                first, _ = prepare(args, store)
+                self.assertEqual(first.base.read_bytes(), b"base weights")
+                state.write_bytes(b"step four weights and optimizer")
+                store.save("distill", dict(first.identity, step=4, row=4, loss=1.0,
+                                           schedule=vars(first.schedule)), state)
+                resumed, _ = prepare(args, LocalCheckpoints(output, mount, expected_step=2))
+                self.assertIsNone(resumed.base)
+                self.assertEqual(resumed.initial["step"], 4)
+                self.assertEqual(resumed.initial["row"], 4)
+                self.assertEqual(resumed.state.read_bytes(), b"step four weights and optimizer")
+                with self.assertRaisesRegex(ValueError, "output checkpoint does not match"):
+                    LocalCheckpoints(output).latest("another-run")
+
     def test_disjoint_file_partitions_exclude_pilot(self):
         def tree(repo, directory, **kwargs):
             spec = next(s for s in SOURCES if s.repo == repo and s.directory == directory)
@@ -211,6 +269,29 @@ class PretrainingTest(unittest.TestCase):
             self.assertEqual(reader.download(reader.latest("pilot"), root).read_bytes(), b"checkpoint two")
             with self.assertRaisesRegex(ValueError, "expected run or step"):
                 LocalCheckpoints(root / "new", root, expected_step=1).latest("pilot")
+
+    def test_local_resume_step_is_a_floor_for_output_checkpoints(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = root / "weights.npz"
+            output = root / "output"
+            inputs = root / "inputs"
+            writer = LocalCheckpoints(output)
+
+            def save(store, step, content):
+                state.write_bytes(content)
+                store.save("distill", dict(backend="tpu", step=step, row=step * 8, loss=2.0), state)
+
+            save(writer, 4, b"older local output")
+            save(LocalCheckpoints(inputs / DIRECTORY), 8, b"pinned mounted output")
+            reader = LocalCheckpoints(output, inputs, expected_step=8)
+            mounted = reader.latest("distill")
+            self.assertEqual(mounted["step"], 8)
+            self.assertEqual(reader.download(mounted, root).read_bytes(), b"pinned mounted output")
+            save(writer, 9, b"newer local output")
+            current = reader.latest("distill")
+            self.assertEqual(current["step"], 9)
+            self.assertEqual(reader.download(current, root).read_bytes(), b"newer local output")
 
     def test_chain_advances_the_previous_step_to_the_next_version_and_stops_at_budget(self):
         with tempfile.TemporaryDirectory() as directory:
