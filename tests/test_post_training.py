@@ -123,6 +123,16 @@ class PostTrainingTest(unittest.TestCase):
         self.assertAlmostEqual(scores.mean().item(), 0, places=6)
         self.assertEqual(group_advantages(torch.zeros(3)).tolist(), [0, 0, 0])
 
+    def test_arithmetic_rl_preselects_unique_eligible_prompts_or_fails_before_rollouts(self):
+        from scripts.train_arithmetic_rl import training_problems
+
+        matcher = build_matcher([], ["count all the chairs"])
+        problems = training_problems(2027, 500, matcher)
+        self.assertEqual(len({item.prompt for item in problems}), 500)
+        self.assertFalse(any("Count all the chairs" in item.prompt for item in problems))
+        with self.assertRaisesRegex(ValueError, "requested 5000 unique prompts"):
+            training_problems(2027, 5000, matcher)
+
     def test_cuda_sft_trims_only_the_unsupervised_suffix(self):
         import torch
 

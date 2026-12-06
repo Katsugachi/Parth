@@ -30,18 +30,30 @@ class Problem:
     answer: int
 
 
-def problem(rng):
-    a, b = rng.randint(2, 15), rng.randint(2, 9)
-    kind = rng.randrange(4)
+def problem(a, b, kind):
     if kind == 0:
         prompt, answer = f"Start at {a}, then increase by {b}. What number do you reach?", a + b
     elif kind == 1:
-        prompt, answer = f"A box holds {a} beads. You remove {min(a, b)}. Count the remaining beads.", a - min(a, b)
+        prompt, answer = f"A box holds {a} beads. You remove {b}. Count the remaining beads.", a - b
     elif kind == 2:
         prompt, answer = f"There are {a} rows with {b} chairs in each row. Count all the chairs.", a * b
     else:
         prompt, answer = f"Share {a * b} markers evenly among {b} groups. How many go into each group?", a
     return Problem(prompt + " Explain briefly and finish with Answer: <number>.", answer)
+
+
+def training_problems(seed, count, matcher):
+    candidates = [(a, b, kind) for a in range(2, 31) for b in range(2, 10) for kind in range(4)
+                  if kind != 1 or b <= a]
+    random.Random(seed).shuffle(candidates)
+    selected = []
+    for operands in candidates:
+        item = problem(*operands)
+        if not contains_overlap(matcher, item.prompt):
+            selected.append(item)
+            if len(selected) == count:
+                return selected
+    raise ValueError(f"requested {count} unique prompts, but only {len(selected)} passed decontamination")
 
 
 def reward(reply, answer):
@@ -101,24 +113,19 @@ def train(args):
     tokenizer = Tokenizer.from_file(str(args.tokenizer))
     special = special_ids(tokenizer)
     config = Decoder(**meta["model"])
+    matcher, inventory = load_matcher(include_short_contexts=True)
+    problems = training_problems(args.seed, args.steps, matcher)
     state = torch.load(path, map_location="cpu", mmap=True, weights_only=True)["model"]
     model, reference = (CausalLM(config).to("cuda").eval() for _ in range(2))
     model.load_state_dict(state)
     reference.load_state_dict(state)
     reference.requires_grad_(False)
     torch.manual_seed(args.seed)
-    rng = random.Random(args.seed)
     generator = torch.Generator(device="cuda").manual_seed(args.seed)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, fused=True)
     scaler = torch.amp.GradScaler("cuda", init_scale=128.0)
-    matcher, inventory = load_matcher(include_short_contexts=True)
-    unique = set()
     solved = updated = seen = 0
-    for _ in range(args.steps * 20):
-        item = problem(rng)
-        if item.prompt in unique or contains_overlap(matcher, item.prompt):
-            continue
-        unique.add(item.prompt)
+    for item in problems:
         prompt, _ = chat_tokens(tokenizer, [("system", SYSTEM), ("user", item.prompt)], generate=True)
         ids, mask, forbidden = rollout(
             model, torch.tensor([prompt], device="cuda"), group=args.group,
@@ -149,10 +156,8 @@ def train(args):
             updated += scaler.get_scale() >= scale
         if seen % 10 == 0 or seen == args.steps:
             print(f"RL prompts={seen} updates={updated} correct={solved}/{seen * args.group}", flush=True)
-        if seen == args.steps:
-            break
-    if seen != args.steps or updated == 0:
-        raise RuntimeError(f"insufficient eligible prompts or reward variation: {seen} prompts, {updated} updates")
+    if updated == 0:
+        raise RuntimeError(f"no policy updates after {seen} prompts")
     with TemporaryDirectory(dir=args.output.parent) as directory:
         state_path = Path(directory) / "state.pt"
         torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict(),
