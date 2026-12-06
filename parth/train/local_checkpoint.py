@@ -39,8 +39,9 @@ class LocalCheckpoints:
             meta, state = read_checkpoint(self.output)
             if meta["checkpoint_run"] != run:
                 raise ValueError("output checkpoint does not match the expected run")
-            self.state = state
-            return meta
+            if self.expected_step is None or meta["step"] >= self.expected_step:
+                self.state = state
+                return meta
         return self.latest_mounted(run)
 
     def latest_mounted(self, run):
