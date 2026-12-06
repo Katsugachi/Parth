@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -11,7 +12,7 @@ from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
 
 from parth.data.decontam import build_matcher
-from parth.data.shards import ShardWriter, read_shard
+from parth.data.shards import ShardWriter, read_shard, sha256_file
 from parth.train.chat import SFT, TARGET, chat_tokens
 from scripts.build_sft_data import ADDITIONAL_MATH, examples, training_row
 from scripts.chain_kaggle_pretrain import run as run_chain
@@ -83,6 +84,37 @@ class PostTrainingTest(unittest.TestCase):
         self.assertEqual(ids.tolist(), [[1, 4, 7, 8, 2], [1, 4, 8, 2, 0]])
         self.assertEqual(targets.tolist(), [[-100, -100, 8, 2], [-100, 8, 2, -100]])
         self.assertEqual(count.item(), 4)
+
+    def test_cuda_checkpoint_exports_tied_weights_with_matching_logits(self):
+        import torch
+        from transformers import AutoModelForCausalLM
+
+        from parth.train.cuda import CausalLM
+        from parth.train.local_checkpoint import LocalCheckpoints
+        from parth.train.throughput import Decoder
+        from scripts.export_hf import export_checkpoint
+
+        model = Decoder(vocab=9, width=8, layers=1, heads=2, intermediate=12, length=16)
+        native = CausalLM(model).eval()
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            tokenizer = root / "tokenizer.json"
+            self.tokenizer.save(str(tokenizer))
+            state = root / "native.pt"
+            torch.save({"model": native.state_dict()}, state)
+            checkpoint = root / "checkpoint"
+            LocalCheckpoints(checkpoint).save("sft", dict(
+                backend="cuda", model=asdict(model), step=1, row=1, loss=0.0,
+                data={"tokenizer": sha256_file(tokenizer)},
+            ), state)
+            export = root / "export"
+            export_checkpoint(checkpoint, tokenizer, export)
+            hf = AutoModelForCausalLM.from_pretrained(export)
+            self.assertIs(hf.lm_head.weight, hf.model.embed_tokens.weight)
+            self.assertEqual(sum(p.numel() for p in hf.parameters()), model.parameters)
+            ids = torch.tensor([[1, 7, 8, 2]])
+            with torch.inference_mode(), torch.autocast("cpu", dtype=torch.float16):
+                torch.testing.assert_close(native(ids), hf(ids).logits, atol=2e-3, rtol=1e-2)
 
     def test_manual_greedy_and_seeded_sample_stop_at_eos(self):
         def logits(ids):
