@@ -287,6 +287,10 @@ top-k sampled answers. Omit `--prompts` for interactive chat (`/reset`,
 `/quit`); set `--temperature 0` for greedy interaction. Use `--checkpoint
 PATH/TO/parth-checkpoint` instead of `--run` for a local checkpoint. Run with
 JAX for TPU-format checkpoints or PyTorch for CUDA-format checkpoints.
+For extra chat-only inference, try `--chat-samples 3` with nonzero temperature.
+It prefers a nonrepetitive majority reply when one exists; otherwise it keeps
+the first nonrepetitive sample. This costs additional forward passes and does
+not affect the leaderboard's multiple-choice likelihood scoring.
 
 ## Training throughput
 

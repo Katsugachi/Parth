@@ -13,10 +13,10 @@ from tokenizers.pre_tokenizers import Whitespace
 
 from parth.data.decontam import build_matcher
 from parth.data.shards import ShardWriter, read_shard, sha256_file
-from parth.train.chat import SFT, TARGET, chat_tokens
-from scripts.build_sft_data import ADDITIONAL_MATH, examples, training_row
+from parth.train.chat import SFT, TARGET, chat_tokens, special_ids
+from scripts.build_sft_data import ADDITIONAL_MATH, concise_chat, examples, replay_row, training_row
 from scripts.chain_kaggle_pretrain import run as run_chain
-from scripts.manual_chat import reply
+from scripts.manual_chat import consensus_reply, reply
 from scripts.push_kaggle_pretrain import KERNELS, SFT_KERNELS, push
 
 
@@ -73,6 +73,35 @@ class PostTrainingTest(unittest.TestCase):
             self.assertEqual(list(examples(ADDITIONAL_MATH[1])),
                              [[("user", "How many are left?"), ("assistant", "To find the amount, subtract two.")]])
 
+    def test_replay_uses_next_token_targets_and_still_excludes_benchmarks(self):
+        special = special_ids(self.tokenizer)
+        text = "Hi Hello Hi Hello Hi Hello"
+        row, status = replay_row(self.tokenizer, text, 5, build_matcher([]), special)
+        self.assertEqual(status, "kept")
+        self.assertEqual(row.tolist(), [1, 7 | TARGET, 8 | TARGET, 7 | TARGET, 8 | TARGET, 7 | TARGET])
+        self.assertEqual(replay_row(self.tokenizer, text, 5, build_matcher([], ["Hi Hello"]), special),
+                         (None, "overlap"))
+
+    def test_concise_chat_keeps_short_multiturn_and_rejects_repeated_phrases(self):
+        self.assertTrue(concise_chat([("user", "Hi"), ("assistant", "Hello."), ("user", "How are you?"),
+                                      ("assistant", "I’m well, thanks.")]))
+        self.assertFalse(concise_chat([("user", "Hi"), ("assistant", "one two three four five " * 2)]))
+
+    def test_arithmetic_rl_uses_relative_verified_brevity_rewards(self):
+        import torch
+
+        from scripts.train_arithmetic_rl import group_advantages, reward
+
+        correct = reward("14 - 6 = 8 apples left.", 8)
+        repeated = reward("one two three four five " * 9 + "\nAnswer: 8", 8)
+        wrong = reward("The number was 8.\nAnswer: 12", 8)
+        self.assertGreater(correct, repeated)
+        self.assertGreater(repeated, wrong)
+        self.assertEqual(wrong, 0)
+        scores = group_advantages(torch.tensor([correct, repeated, wrong]))
+        self.assertAlmostEqual(scores.mean().item(), 0, places=6)
+        self.assertEqual(group_advantages(torch.zeros(3)).tolist(), [0, 0, 0])
+
     def test_cuda_sft_trims_only_the_unsupervised_suffix(self):
         import torch
 
@@ -126,6 +155,29 @@ class PostTrainingTest(unittest.TestCase):
         for temperature in (0, 0.8):
             self.assertEqual(reply(self.tokenizer, logits, [("user", "Hi")], 16, 8, temperature, 1,
                                    np.random.default_rng(17)), "Hello")
+
+    def test_chat_voting_prefers_majority_or_replaces_a_repetitive_first_answer(self):
+        samples = iter(["Hello there.", "hello  there."])
+        self.assertEqual(consensus_reply("Good morning.", lambda: next(samples), 3), "Hello there.")
+        samples = iter(["Good morning.", "Hi there."])
+        self.assertEqual(consensus_reply("Hi there friend today " * 2, lambda: next(samples), 3), "Good morning.")
+        self.assertEqual(consensus_reply("Good morning.", lambda: "Hi there.", 2), "Good morning.")
+
+    def test_weight_edit_changes_only_the_selected_ffn_and_resets_unselected_layers(self):
+        import torch
+
+        from parth.train.cuda import CausalLM
+        from parth.train.throughput import Decoder
+        from scripts.edit_parth_weights import edit_network
+
+        model = CausalLM(Decoder(vocab=9, width=8, layers=2, heads=2, intermediate=12, length=16))
+        original = {name: value.detach().clone() for name, value in model.named_parameters()}
+        endpoint = {name: value + 2 for name, value in original.items()}
+        edit_network(model, original, endpoint, 2, 2, 0.5)
+        selected = edit_network(model, original, endpoint, 2, 1, 0.5)
+        self.assertEqual(selected, ("blocks.1.gate_up.weight", "blocks.1.down.weight"))
+        for name, value in model.named_parameters():
+            torch.testing.assert_close(value, original[name] + (1 if name in selected else 0))
 
     def test_kaggle_refuses_fresh_sft_without_base_kernel(self):
         with patch("scripts.push_kaggle_pretrain.subprocess.check_output",
