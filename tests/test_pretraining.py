@@ -270,6 +270,29 @@ class PretrainingTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "expected run or step"):
                 LocalCheckpoints(root / "new", root, expected_step=1).latest("pilot")
 
+    def test_local_resume_step_is_a_floor_for_output_checkpoints(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = root / "weights.npz"
+            output = root / "output"
+            inputs = root / "inputs"
+            writer = LocalCheckpoints(output)
+
+            def save(store, step, content):
+                state.write_bytes(content)
+                store.save("distill", dict(backend="tpu", step=step, row=step * 8, loss=2.0), state)
+
+            save(writer, 4, b"older local output")
+            save(LocalCheckpoints(inputs / DIRECTORY), 8, b"pinned mounted output")
+            reader = LocalCheckpoints(output, inputs, expected_step=8)
+            mounted = reader.latest("distill")
+            self.assertEqual(mounted["step"], 8)
+            self.assertEqual(reader.download(mounted, root).read_bytes(), b"pinned mounted output")
+            save(writer, 9, b"newer local output")
+            current = reader.latest("distill")
+            self.assertEqual(current["step"], 9)
+            self.assertEqual(reader.download(current, root).read_bytes(), b"newer local output")
+
     def test_chain_advances_the_previous_step_to_the_next_version_and_stops_at_budget(self):
         with tempfile.TemporaryDirectory() as directory:
             args = SimpleNamespace(workspace=Path(directory), backend="cuda", tokens=12_300,
