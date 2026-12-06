@@ -4,18 +4,20 @@ import json
 import re
 from collections import Counter
 from dataclasses import asdict
+from itertools import islice
 from pathlib import Path
 from time import perf_counter
 
 import pyarrow.parquet as pq
-from huggingface_hub import hf_hub_download
+import numpy as np
+from huggingface_hub import HfApi, hf_hub_download
 from tokenizers import Tokenizer
 
 from parth.data.build import pack
 from parth.data.decontam import NGRAM, contains_overlap, load_matcher
 from parth.data.manifest import run_prefix
-from parth.data.shards import ShardWriter, sha256_file
-from parth.data.sources import MAX_DOCUMENT_CHARS, SPECIAL_TOKENS, SOURCES, Source
+from parth.data.shards import DTYPE, ShardWriter, sha256_file
+from parth.data.sources import EOS, MAX_DOCUMENT_CHARS, SPECIAL_TOKENS, SOURCES, Source
 from parth.train.throughput import Decoder
 
 TEACHER = "mistralai/Mixtral-8x7B-Instruct-v0.1"
@@ -40,7 +42,25 @@ QUIZ = re.compile(
 )
 
 
-def documents(source, files, matcher, counts, opened):
+PROSE_SPLITS = ("openstax", "wikihow", "stanford", "stories", "khanacademy", "web_samples_v1", "web_samples_v2")
+
+
+def scaled_plan():
+    api = HfApi()
+    teacher = tuple(Source(f"cosmopedia-{split}", SYNTHETIC[0].repo, COSMOPEDIA,
+                           f"data/{split}", "text", 1, "apache-2.0") for split in PROSE_SPLITS)
+    plan = {}
+    for source in (*teacher, WEB, MATH):
+        files = sorted(entry.path for entry in api.list_repo_tree(
+            source.repo, path_in_repo=source.directory, revision=source.revision, repo_type="dataset",
+        ) if entry.path.endswith(".parquet"))
+        if not files:
+            raise ValueError(f"no pinned parquet files for {source.name}")
+        plan[source] = files
+    return plan, teacher
+
+
+def documents(source, files, matcher, counts, opened, seen=None):
     for file in files:
         path = hf_hub_download(source.repo, file, repo_type="dataset", revision=source.revision, token=False)
         opened.append(file)
@@ -55,14 +75,63 @@ def documents(source, files, matcher, counts, opened):
                 elif contains_overlap(matcher, text):
                     counts["overlap"] += 1
                 else:
+                    if seen is not None:
+                        digest = hashlib.sha256(" ".join(text.split()).encode()).digest()
+                        if digest in seen:
+                            counts["duplicates"] += 1
+                            continue
+                        seen.add(digest)
                     counts["kept"] += 1
                     yield text
 
 
-def build(output, tokenizer_path, run, tokens, length=Decoder().length):
+def source_batches(tokenizer, stream, eos):
+    while texts := list(islice(stream, 32)):
+        encoded = tokenizer.encode_batch_fast(texts, add_special_tokens=False)
+        yield np.asarray([token for item in encoded for token in (*item.ids, eos)], dtype=DTYPE)
+
+
+def pack_scaled(tokenizer, streams, teacher, writer, total, block):
+    eos = tokenizer.token_to_id(EOS)
+    batches = {source: source_batches(tokenizer, stream, eos) for source, stream in streams.items()}
+    used = Counter()
+    buffers = {}
+    groups = [(list(teacher), 55), ([WEB], 35), ([MATH], 10)]
+    start = perf_counter()
+    emitted = 0
+    while emitted < total:
+        pieces = []
+        delta = Counter()
+        for active, weight in groups:
+            needed = block * weight // 100
+            while needed:
+                if not active:
+                    return used, emitted
+                source = min(active, key=lambda spec: used[spec] + delta[spec])
+                ids = buffers.get(source)
+                if ids is None or not len(ids):
+                    ids = next(batches[source], None)
+                    if ids is None:
+                        active.remove(source)
+                        continue
+                size = min(needed, len(ids))
+                pieces.append(ids[:size])
+                buffers[source] = ids[size:]
+                delta[source] += size
+                needed -= size
+        writer.append(np.concatenate(pieces))
+        used.update(delta)
+        emitted += block
+        if emitted % 20_480_000 == 0 or emitted == total:
+            print(f"{emitted:,}/{total:,} tokens ({emitted / (perf_counter() - start):,.0f} tok/s)", flush=True)
+    return used, emitted
+
+
+def build(output, tokenizer_path, run, tokens, length=Decoder().length, *, scaled=False):
     run_prefix(run)
-    total = tokens // length * length
-    if total < length:
+    block = 40 * length if scaled else length
+    total = tokens // block * block
+    if total < block:
         raise ValueError("token budget must fit at least one complete sequence")
     tokenizer = Tokenizer.from_file(str(tokenizer_path))
     special = {token: tokenizer.token_to_id(token) for token in SPECIAL_TOKENS}
@@ -73,13 +142,18 @@ def build(output, tokenizer_path, run, tokens, length=Decoder().length):
     tokenizer_file.write_bytes(tokenizer_path.read_bytes())
     print("Building benchmark overlap index", flush=True)
     matcher, inventory = load_matcher()
-    counts = {source: Counter() for source in FILES}
-    opened = {source: [] for source in FILES}
-    streams = {source: documents(source, files, matcher, counts[source], opened[source])
-               for source, files in FILES.items()}
-    with ShardWriter(output, length, 1024) as writer:
-        used, _ = pack(tokenizer, streams, writer, total, 16, perf_counter(), [])
-    if any(used[source] == 0 for source in FILES):
+    plan, teacher = scaled_plan() if scaled else (FILES, SYNTHETIC)
+    counts = {source: Counter() for source in plan}
+    opened = {source: [] for source in plan}
+    seen = set() if scaled else None
+    streams = {source: documents(source, files, matcher, counts[source], opened[source], seen)
+               for source, files in plan.items()}
+    with ShardWriter(output, length, 16_384 if scaled else 1024) as writer:
+        if scaled:
+            used, total = pack_scaled(tokenizer, streams, teacher, writer, total, block)
+        else:
+            used, _ = pack(tokenizer, streams, writer, total, 16, perf_counter(), [])
+    if not total or (not scaled and any(used[source] == 0 for source in plan)):
         raise ValueError("token budget did not include all distillation sources")
     manifest = {
         "format": "parth-uint16-v1", "dtype": "<u2", "sequence_length": length, "requested_tokens": tokens,
@@ -88,8 +162,8 @@ def build(output, tokenizer_path, run, tokens, length=Decoder().length):
                       "vocab_size": Decoder().vocab, "special_tokens": special},
         "teacher": TEACHER, "distillation": "sequence-level-next-token",
         "sources": [dict(asdict(source), tokens=used[source], files_opened=opened[source],
-                         documents=dict(counts[source]), teacher=TEACHER if source in SYNTHETIC else None)
-                    for source in FILES],
+                         documents=dict(counts[source]), teacher=TEACHER if source in teacher else None)
+                    for source in plan],
         "decontamination": {"words_per_ngram": NGRAM, "benchmarks": inventory, "quiz_markers_excluded": True},
     }
     revision = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
@@ -105,8 +179,9 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--run", required=True)
     parser.add_argument("--tokens", type=int, default=16_777_216)
+    parser.add_argument("--scaled", action="store_true", help="Use all approved prose splits and deduplicate documents")
     args = parser.parse_args()
-    build(args.output, args.tokenizer, args.run, args.tokens)
+    build(args.output, args.tokenizer, args.run, args.tokens, scaled=args.scaled)
 
 
 if __name__ == "__main__":

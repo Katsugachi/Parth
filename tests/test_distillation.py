@@ -17,6 +17,28 @@ from scripts import build_distillation_data as distill
 
 
 class DistillationDataTest(unittest.TestCase):
+    def test_scaled_pack_deduplicates_across_sources_and_keeps_exact_proportions(self):
+        vocab = {word: i for i, word in enumerate([*SPECIAL_TOKENS, "[UNK]", "teacher", "web", "math", "same"])}
+        tokenizer = Tokenizer(WordLevel(vocab, unk_token="[UNK]"))
+        tokenizer.pre_tokenizer = Whitespace()
+        teacher = distill.SYNTHETIC[0]
+        plan = {source: [f"{source.name}.parquet"] for source in (teacher, distill.WEB, distill.MATH)}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "tokenizer.json"
+            tokenizer.save(str(path))
+            for (spec, (name,)), word in zip(plan.items(), ("teacher", "web", "math")):
+                docs = ["same"] if word == "teacher" else ["  same  "]
+                docs += [" ".join([word] * count) for count in range(8, 90)]
+                pq.write_table(pa.table({spec.column: docs}), root / name)
+            with (patch.object(distill, "scaled_plan", return_value=(plan, (teacher,))),
+                  patch.object(distill, "Decoder", return_value=SimpleNamespace(vocab=len(vocab))),
+                  patch.object(distill, "hf_hub_download", side_effect=lambda repo, file, **kw: root / file),
+                  patch.object(distill, "load_matcher", return_value=(build_matcher([]), []))):
+                manifest = distill.build(root / "out", path, "scaled-test", 80, 2, scaled=True)
+            self.assertEqual([row["tokens"] for row in manifest["sources"]], [44, 28, 8])
+            self.assertEqual([row["documents"].get("duplicates", 0) for row in manifest["sources"]], [0, 1, 1])
+
     def test_packs_only_filtered_prose_and_records_teacher_and_replay(self):
         benchmark = "one two three four five six seven eight nine ten eleven twelve thirteen"
         clean = "An ordinary article describes a quiet neighborhood"

@@ -337,6 +337,40 @@ class PretrainingTest(unittest.TestCase):
             self.assertEqual(push.call_count, 1)
             self.assertEqual(archive.call_args.args[0], "katsugachi/parth-t4-pretrain-pilot/4")
 
+    def test_tpu_distillation_submits_once_then_resumes_and_archives(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = SimpleNamespace(
+                workspace=Path(directory), backend="tpu", tokens=32_768, run=["teacher"],
+                dataset_source=["owner/data"], checkpoint_run="distill", checkpoint_repo="owner/checkpoints",
+                session_seconds=320, checkpoint_seconds=180, timeout=1200, batch_per_device=1,
+                log_every=20, warmup_steps=100, distill=True, submit_only=True,
+                base_run="base", base_step=10, base_sha256="abc", base_kernel="owner/base",
+            )
+            with (patch("scripts.chain_kaggle_pretrain.push", side_effect=[1, 2]) as push,
+                  patch("scripts.chain_kaggle_pretrain.Checkpoints") as checkpoints,
+                  patch("scripts.chain_kaggle_pretrain.latest_kernel", side_effect=[
+                      (0, None, None), (1, "COMPLETE", None)]),
+                  patch("scripts.chain_kaggle_pretrain.subprocess.check_output",
+                        return_value="KernelWorkerStatus.QUEUED") as status,
+                  patch("scripts.chain_kaggle_pretrain.await_session") as await_session,
+                  patch("scripts.chain_kaggle_pretrain.archive", side_effect=[1, 2]) as archive):
+                checkpoints.return_value.latest.return_value = None
+                run_chain(args)
+                status.assert_called_once_with(
+                    ["kaggle", "kernels", "status", "katsugachi/parth-distill-tpu/1"], text=True)
+                await_session.assert_not_called()
+                archive.assert_not_called()
+                args.submit_only = False
+                run_chain(args)
+            first, second = push.call_args_list
+            self.assertEqual((first.args[-1], second.args[-1]), (None, 1))
+            self.assertEqual(first.kwargs["base_kernel"], "owner/base")
+            self.assertNotIn("base_kernel", second.kwargs)
+            self.assertTrue(all(call.kwargs["distill"] and "--sft" not in call.args[2]
+                                and "--base-sha256" in call.args[2] for call in (first, second)))
+            self.assertEqual([call.args[0] for call in archive.call_args_list],
+                             ["katsugachi/parth-distill-tpu/1", "katsugachi/parth-distill-tpu/2"])
+
     def test_chain_refuses_fresh_workspace_for_existing_checkpoint_run(self):
         with tempfile.TemporaryDirectory() as directory:
             args = SimpleNamespace(workspace=Path(directory), backend="cuda", tokens=12_288,

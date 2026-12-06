@@ -267,6 +267,22 @@ data cursor start fresh. Omit `--sft` for full next-token training.
 The manifest records the source revisions, filter counts, teacher and actual
 token mixture. Keep the base mount unchanged; save each experiment separately.
 
+For a ~3B-token TPU run, pass `--scaled --tokens 3000000000` to the
+builder. It uses the pinned OpenStax, WikiHow, Stanford, stories, Khan Academy,
+and two web-prose splits (not `auto_math_text`), suppresses duplicate documents
+across sources, and writes only complete blocks at the 55/35/10 ratio. If a
+source runs out, use the actual token count recorded in the manifest.
+Mirror the packed output with `scripts.mirror_kaggle_data --run`,
+`--source` and the manifest's `kaggle_mirror.revision`.
+
+Start the separate TPU chain with `scripts.chain_kaggle_pretrain tpu --distill`,
+the mirror slugs, `--base-run tpu-main-30b-native --base-step 1831054`, a
+completed Kaggle base kernel reference, and `--base-sha256` from the pinned
+HF checkpoint. Use a new `--checkpoint-run` and workspace. `--submit-only`
+records the submitted version and exits after one status confirmation. Run
+again without it to archive to HF and chain from the pinned prior output
+rather than reloading the base.
+
 ## Post-training and manual chat
 
 Use the tokenizer from the base checkpoint's pinned data run. The SFT builder
