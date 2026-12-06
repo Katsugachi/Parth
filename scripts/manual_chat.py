@@ -1,5 +1,6 @@
 import argparse
 import json
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -84,6 +85,25 @@ def reply(tokenizer, logits, messages, context, max_new, temperature, top_k, rng
     return tokenizer.decode(generated, skip_special_tokens=True).strip()
 
 
+def consensus_reply(first, sample, count):
+    replies = {}
+    votes = Counter()
+    for answer in [first, *(sample() for _ in range(count - 1))]:
+        tokens = answer.casefold().split()
+        phrases = list(zip(*(tokens[i:] for i in range(4))))
+        if not tokens or len(set(phrases)) != len(phrases):
+            continue
+        key = " ".join(tokens)
+        replies.setdefault(key, answer)
+        votes[key] += 1
+    if not votes:
+        return first
+    key, votes_for_key = votes.most_common(1)[0]
+    if votes_for_key > count // 2:
+        return replies[key]
+    return replies.get(" ".join(first.casefold().split()), next(iter(replies.values())))
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run a manual Parth fluency check.")
     parser.add_argument("--tokenizer", type=Path, required=True)
@@ -97,9 +117,13 @@ def main():
     parser.add_argument("--top-k", type=int, default=40)
     parser.add_argument("--max-new", type=int, default=96)
     parser.add_argument("--seed", type=int, default=17)
+    parser.add_argument("--chat-samples", type=int, default=1,
+                        help="Try sampled continuations for chat-only majority voting (default: disabled)")
     args = parser.parse_args()
     if not np.isfinite(args.temperature) or args.temperature < 0 or min(args.top_k, args.max_new) < 1:
         parser.error("temperature must be finite and nonnegative; token limits must be positive")
+    if args.chat_samples < 1 or (args.chat_samples > 1 and args.temperature == 0):
+        parser.error("chat sample count must be positive; voting requires sampling")
 
     if args.checkpoint:
         meta, path = read_checkpoint(args.checkpoint)
@@ -120,16 +144,24 @@ def main():
                                                      "vocab_size": model.vocab, "special_tokens": special})
     logits = load_model(model, meta["backend"], path, special["<|pad|>"])
     rng = np.random.default_rng(args.seed)
+    voting_rng = np.random.default_rng(args.seed + 1)
     system = [("system", args.system)] if args.system else []
 
     def respond(messages, temperature):
         return reply(tokenizer, logits, messages, model.length, args.max_new, temperature, args.top_k, rng)
 
+    def vote(messages, first):
+        return consensus_reply(first, lambda: reply(tokenizer, logits, messages, model.length,
+                               args.max_new, args.temperature, args.top_k, voting_rng), args.chat_samples)
+
     if args.prompts:
         for prompt in PROMPTS:
             messages = [*system, ("user", prompt)]
-            print(json.dumps({"prompt": prompt, "greedy": respond(messages, 0),
-                              "sampled": respond(messages, args.temperature)}, ensure_ascii=False), flush=True)
+            record = {"prompt": prompt, "greedy": respond(messages, 0),
+                      "sampled": respond(messages, args.temperature)}
+            if args.chat_samples > 1:
+                record["consensus"] = vote(messages, record["sampled"])
+            print(json.dumps(record, ensure_ascii=False), flush=True)
         return
 
     history = list(system)
@@ -144,7 +176,10 @@ def main():
             history = list(system)
         elif prompt:
             try:
-                answer = respond([*history, ("user", prompt)], args.temperature)
+                messages = [*history, ("user", prompt)]
+                answer = respond(messages, args.temperature)
+                if args.chat_samples > 1:
+                    answer = vote(messages, answer)
             except ValueError as error:
                 print(error)
                 continue

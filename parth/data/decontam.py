@@ -66,23 +66,29 @@ def benchmark_texts(kind, row):
     return chain((context,), options, (f"{context} {option}" for option in options))
 
 
-def build_matcher(texts):
+def build_matcher(texts, short_contexts=()):
     matcher = ahocorasick.Automaton(ahocorasick.STORE_INTS)
     for text in texts:
         tokens = words(text)
         for start in range(len(tokens) - NGRAM + 1):
             matcher.add_word(" " + " ".join(tokens[start:start + NGRAM]) + " ", 1)
+    for text in short_contexts:
+        tokens = words(text)
+        if 0 < len(tokens) < NGRAM:
+            context = " " + " ".join(tokens) + " "
+            matcher.add_word(f"\0{context}\0" if len(tokens) == 1 else context, 1)
     if len(matcher):
         matcher.make_automaton()
     return matcher
 
 
 def contains_overlap(matcher, text):
-    return bool(len(matcher)) and next(matcher.iter(" " + " ".join(words(text)) + " "), None) is not None
+    return bool(len(matcher)) and next(matcher.iter("\0 " + " ".join(words(text)) + " \0"), None) is not None
 
 
-def load_matcher():
+def load_matcher(*, include_short_contexts=False):
     inventory = []
+    short_contexts = set()
 
     def inputs():
         for spec in BENCHMARKS:
@@ -96,12 +102,17 @@ def load_matcher():
                 count = 0
                 for row in rows:
                     count += 1
-                    yield from benchmark_texts(spec.kind, row)
+                    texts = iter(benchmark_texts(spec.kind, row))
+                    context = next(texts)
+                    if include_short_contexts and len(words(context)) < NGRAM:
+                        short_contexts.add(context)
+                    yield context
+                    yield from texts
                 if not count:
                     raise ValueError(f"empty benchmark split {spec.repo}/{file}")
                 inventory.append({"repo": spec.repo, "revision": spec.revision, "file": file, "rows": count})
 
-    matcher = build_matcher(inputs())
+    matcher = build_matcher(inputs(), short_contexts)
     if not len(matcher):
         raise ValueError("empty benchmark index")
     return matcher, inventory
