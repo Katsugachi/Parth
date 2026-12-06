@@ -57,6 +57,13 @@ class PostTrainingTest(unittest.TestCase):
         self.assertEqual(training_row(self.tokenizer, [("user", "What is 14 plus 6?"),
                                                         ("assistant", "Twenty.")], 64, matcher), (None, "overlap"))
 
+    def test_single_word_benchmark_context_requires_a_whole_text_match(self):
+        matcher = build_matcher([], ["can"])
+        self.assertEqual(training_row(self.tokenizer, [("user", "Can?"), ("assistant", "Hello")],
+                                      16, matcher), (None, "overlap"))
+        self.assertEqual(training_row(self.tokenizer, [("user", "I can help you with your appointment."),
+                                                        ("assistant", "Hello")], 16, matcher)[1], "kept")
+
     def test_open_math_sources_require_worked_question_answer_pairs(self):
         rows = [
             {"question": "Add two and two.", "answer": "Two plus two equals four."},

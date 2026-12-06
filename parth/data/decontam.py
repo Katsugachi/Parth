@@ -75,14 +75,15 @@ def build_matcher(texts, short_contexts=()):
     for text in short_contexts:
         tokens = words(text)
         if 0 < len(tokens) < NGRAM:
-            matcher.add_word(" " + " ".join(tokens) + " ", 1)
+            context = " " + " ".join(tokens) + " "
+            matcher.add_word(f"\0{context}\0" if len(tokens) == 1 else context, 1)
     if len(matcher):
         matcher.make_automaton()
     return matcher
 
 
 def contains_overlap(matcher, text):
-    return bool(len(matcher)) and next(matcher.iter(" " + " ".join(words(text)) + " "), None) is not None
+    return bool(len(matcher)) and next(matcher.iter("\0 " + " ".join(words(text)) + " \0"), None) is not None
 
 
 def load_matcher(*, include_short_contexts=False):
