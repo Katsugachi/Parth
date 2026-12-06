@@ -139,8 +139,8 @@ def build(output, tokenizer_path, length, per_source, *, math_cot=False, chat_li
                 active.remove((index, stream))
     if any(count["kept"] == 0 for count in counters):
         raise ValueError("at least one SFT source had no usable examples")
-    if replay_limit and [count["kept"] for count in counters] != limits:
-        raise ValueError("at least one source could not meet the requested replay mixture")
+    if replay_limit and counters[-1]["kept"] != replay_limit:
+        raise ValueError("Ultra-FineWeb could not meet the requested replay count")
     manifest = {
         "format": "parth-uint16-v1", "dtype": "<u2", "objective": SFT,
         "sequence_length": length + 1, "total_tokens": sum(entry["tokens"] for entry in writer.shards),

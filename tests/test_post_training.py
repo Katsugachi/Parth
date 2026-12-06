@@ -14,7 +14,7 @@ from tokenizers.pre_tokenizers import Whitespace
 from parth.data.decontam import build_matcher
 from parth.data.shards import ShardWriter, read_shard, sha256_file
 from parth.train.chat import SFT, TARGET, chat_tokens, special_ids
-from scripts.build_sft_data import ADDITIONAL_MATH, concise_chat, examples, replay_row, training_row
+from scripts.build_sft_data import ADDITIONAL_MATH, REPLAY, SOURCES, build, concise_chat, examples, replay_row, training_row
 from scripts.chain_kaggle_pretrain import run as run_chain
 from scripts.manual_chat import consensus_reply, reply
 from scripts.push_kaggle_pretrain import KERNELS, SFT_KERNELS, push
@@ -81,6 +81,27 @@ class PostTrainingTest(unittest.TestCase):
         self.assertEqual(row.tolist(), [1, 7 | TARGET, 8 | TARGET, 7 | TARGET, 8 | TARGET, 7 | TARGET])
         self.assertEqual(replay_row(self.tokenizer, text, 5, build_matcher([], ["Hi Hello"]), special),
                          (None, "overlap"))
+
+    def test_replay_build_allows_a_shorter_gsm8k_train_split(self):
+        pair = [("user", "Hi"), ("assistant", "Hello")]
+
+        def records(source):
+            if source == REPLAY:
+                yield "Hi Hello " * 24
+            else:
+                yield pair
+                if source == SOURCES[0]:
+                    yield pair
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tokenizer = root / "tokenizer.json"
+            self.tokenizer.save(str(tokenizer))
+            with (patch("scripts.build_sft_data.examples", side_effect=records),
+                  patch("scripts.build_sft_data.load_matcher", return_value=(build_matcher([]), []))):
+                build(root / "sft", tokenizer, 48, 2, replay_limit=1)
+            manifest = json.loads((root / "sft" / "manifest.json").read_text())
+            self.assertEqual([source["kept"] for source in manifest["sources"]], [2, 1, 1])
 
     def test_concise_chat_keeps_short_multiturn_and_rejects_repeated_phrases(self):
         self.assertTrue(concise_chat([("user", "Hi"), ("assistant", "Hello."), ("user", "How are you?"),
