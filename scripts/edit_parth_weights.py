@@ -97,6 +97,7 @@ def run(args):
     if (rl.get("rl", {}).get("parent") != meta["sha256"] or rl["model"] != meta["model"]
             or sha256_file(args.tokenizer) != meta["data"]["tokenizer"] or args.output.exists()):
         raise ValueError("expected the RL checkpoint's SFT parent, pinned tokenizer and unused output")
+    args.output.parent.mkdir(parents=True, exist_ok=True)
     model = Decoder(**meta["model"])
     device = torch.device("cuda")
     network = CausalLM(model).to(device).eval()

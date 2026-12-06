@@ -133,6 +133,36 @@ class PostTrainingTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "requested 5000 unique prompts"):
             training_problems(2027, 5000, matcher)
 
+    def test_post_training_creates_nested_checkpoint_parents_before_compute(self):
+        from scripts import edit_parth_weights, train_arithmetic_rl
+
+        parent = {"backend": "cuda", "sha256": "sft", "data": {"tokenizer": "tokenizer"}, "model": {}}
+        rl = {"rl": {"parent": "sft"}, "model": {}}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = SimpleNamespace(checkpoint=root / "sft", sft=root / "sft", rl=root / "rl",
+                                   tokenizer=root / "tokenizer")
+
+            def stop_before_compute(*args_, **kwargs):
+                self.assertTrue(args.output.parent.is_dir())
+                self.assertFalse(args.output.exists())
+                raise InterruptedError
+
+            args.output = root / "artifacts" / "training" / "rl"
+            with (patch.object(train_arithmetic_rl, "read_checkpoint", return_value=(parent, args.checkpoint)),
+                  patch.object(train_arithmetic_rl, "sha256_file", side_effect=["sft", "tokenizer"]),
+                  patch.object(train_arithmetic_rl, "Tokenizer") as tokenizer):
+                tokenizer.from_file.side_effect = stop_before_compute
+                with self.assertRaises(InterruptedError):
+                    train_arithmetic_rl.train(args)
+
+            args.output = root / "artifacts" / "experiments" / "edit"
+            with (patch.object(edit_parth_weights, "load", side_effect=[(parent, {}), (rl, {})]),
+                  patch.object(edit_parth_weights, "sha256_file", return_value="tokenizer"),
+                  patch.object(edit_parth_weights, "Decoder", side_effect=stop_before_compute)):
+                with self.assertRaises(InterruptedError):
+                    edit_parth_weights.run(args)
+
     def test_cuda_sft_trims_only_the_unsupervised_suffix(self):
         import torch
 

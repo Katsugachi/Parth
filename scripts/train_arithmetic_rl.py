@@ -110,6 +110,7 @@ def train(args):
         raise ValueError("expected a verified CUDA checkpoint")
     if sha256_file(args.tokenizer) != meta["data"]["tokenizer"] or args.output.exists():
         raise ValueError("tokenizer checksum mismatch or output already exists")
+    args.output.parent.mkdir(parents=True, exist_ok=True)
     tokenizer = Tokenizer.from_file(str(args.tokenizer))
     special = special_ids(tokenizer)
     config = Decoder(**meta["model"])
