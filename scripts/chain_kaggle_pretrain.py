@@ -114,19 +114,20 @@ def completed_session_count(progress):
     return None
 
 
-def distillation_budget(args, journal, length):
+def distillation_budget(args, progress, length):
     manifest_path = getattr(args, "data_manifest", None)
     if manifest_path is None:
-        if journal.exists():
-            return args.tokens
+        if progress is not None:
+            return args.tokens, progress["configuration"].get("mounted_data_revision")
         raise ValueError("a new distillation chain requires --data-manifest for the mirrored corpus")
     manifest = parse_manifest(manifest_path)
+    mirror = manifest.get("kaggle_mirror", {})
     if (manifest.get("distillation") != "sequence-level-next-token"
             or manifest.get("objective") is not None
             or manifest["sequence_length"] != length
-            or args.run != [manifest.get("kaggle_mirror", {}).get("run")]):
-        raise ValueError("--data-manifest must match the distillation run and model sequence length")
-    return min(args.tokens, manifest["total_tokens"])
+            or args.run != [mirror.get("run")] or not mirror.get("revision")):
+        raise ValueError("--data-manifest must pin the distillation run and match the model sequence length")
+    return min(args.tokens, manifest["total_tokens"]), mirror["revision"]
 
 
 def run(args):
@@ -137,10 +138,11 @@ def run(args):
         raise ValueError(f"--base-kernel is required for the first {stage} session")
     args.workspace.mkdir(parents=True, exist_ok=True)
     journal = args.workspace / "chain.json"
+    progress = json.loads(journal.read_text()) if journal.exists() else None
     kernel = (DISTILL_KERNELS if distill else SFT_KERNELS if from_base else KERNELS)[args.backend]
     batch_rows = args.batch_per_device * (2 if args.backend == "cuda" else 8)
     length = Decoder().length
-    tokens = distillation_budget(args, journal, length) if distill else args.tokens
+    tokens, data_revision = distillation_budget(args, progress, length) if distill else (args.tokens, None)
     resume_dataset = getattr(args, "resume_dataset", None)
     controls = {"workspace", "stop_after_version", "max_sessions", "submit_only", "data_manifest"}
     optional = {"base_run", "base_step", "base_kernel", "base_sha256", "peak_lr", "resume_dataset",
@@ -149,18 +151,20 @@ def run(args):
                      if key not in controls and not (key in optional and value is None)
                      and not (key in ("append_mounted_runs", "distill") and not value)}
     configuration["tokens"] = tokens
-    progress = {"configuration": configuration, "completed_step": 0, "pending_version": None,
-                "completed_sessions": 0}
-    if journal.exists():
-        progress = json.loads(journal.read_text())
+    if data_revision is not None:
+        configuration["mounted_data_revision"] = data_revision
+    if progress is not None:
         if progress["configuration"] != configuration and not can_extend(progress, configuration):
             raise ValueError("driver arguments do not match saved chain")
-    elif resume_dataset:
-        seed = checkpoint_store(args).latest(args.checkpoint_run)
-        if (seed is None or seed["backend"] != args.backend or seed["batch_rows"] != batch_rows
-                or seed["data"]["runs"] != args.run or not valid_cursor(seed)):
-            raise ValueError("resume dataset requires a matching durable checkpoint")
-        progress.update(completed_step=seed["step"], row_offset=seed.get("row_offset", 0))
+    else:
+        progress = {"configuration": configuration, "completed_step": 0, "pending_version": None,
+                    "completed_sessions": 0}
+        if resume_dataset:
+            seed = checkpoint_store(args).latest(args.checkpoint_run)
+            if (seed is None or seed["backend"] != args.backend or seed["batch_rows"] != batch_rows
+                    or seed["data"]["runs"] != args.run or not valid_cursor(seed)):
+                raise ValueError("resume dataset requires a matching durable checkpoint")
+            progress.update(completed_step=seed["step"], row_offset=seed.get("row_offset", 0))
     row_offset = progress.get("row_offset", 0)
     limit = (tokens // length - row_offset) // batch_rows
     if limit < 1:
@@ -219,7 +223,8 @@ def run(args):
                     progress["pending_submission"] = intent
                     persist()
                 initial_dataset = resume_dataset if last_completed is None else None
-                progress["pending_version"] = push_next(args, limit, previous, intent["id"], initial_dataset)
+                progress["pending_version"] = push_next(
+                    args, limit, previous, intent["id"], initial_dataset, data_revision=data_revision)
             progress.pop("pending_submission", None)
             persist()
         version = progress["pending_version"]
@@ -242,7 +247,7 @@ def run(args):
           flush=True)
 
 
-def push_next(args, limit, previous, submission_id, resume_dataset=None):
+def push_next(args, limit, previous, submission_id, resume_dataset=None, *, data_revision=None):
     arguments = ["--checkpoint-run", args.checkpoint_run, "--max-steps", str(limit),
                  "--max-seconds", str(args.session_seconds), "--checkpoint-seconds",
                  str(args.checkpoint_seconds), "--batch-per-device", str(args.batch_per_device),
@@ -253,6 +258,8 @@ def push_next(args, limit, previous, submission_id, resume_dataset=None):
         arguments += ["--append-mounted-runs"]
     for name in args.run:
         arguments += ["--run", name]
+    if data_revision is not None:
+        arguments += ["--kaggle-data-revision", data_revision]
     options = {"submission_id": submission_id}
     if resume_dataset:
         options["resume_dataset"] = resume_dataset

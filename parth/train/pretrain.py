@@ -42,6 +42,9 @@ def prepare(args, checkpoints):
     revision = meta["data"]["revision"] if meta else args.data_revision
     if args.mounted_data:
         runs, revision, (length, tokenizer, vocab) = resolve_mounted(args.mounted_data, args.run)
+        expected_revision = getattr(args, "kaggle_data_revision", None)
+        if expected_revision is not None and revision != {args.run[0]: expected_revision}:
+            raise ValueError("mounted corpus revision does not match --kaggle-data-revision")
     else:
         runs, revision, (length, tokenizer, vocab) = resolve_runs(args.dataset, args.run, revision)
     if runs[0].manifest.get("objective") != (SFT if args.sft else None):
@@ -143,6 +146,7 @@ def main(argv=None):
                         help="Allow appending pinned Kaggle runs after the saved pretraining data")
     parser.add_argument("--local-checkpoints", type=Path, help="Write checkpoints to this local directory")
     parser.add_argument("--kaggle-resume-step", type=int, help="Require this checkpoint step in the Kaggle inputs")
+    parser.add_argument("--kaggle-data-revision", help="Required revision of a single mounted Kaggle data run")
     parser.add_argument("--resume-from", help="Initialize a new checkpoint run from another run's latest step")
     parser.add_argument("--sft", action="store_true", help="Train only on assistant targets")
     parser.add_argument("--base-run", help="Initialize weights from a pretraining run with a fresh optimizer and data cursor")
@@ -173,6 +177,8 @@ def main(argv=None):
         parser.error("--mounted-data and --local-checkpoints must be used together")
     if args.kaggle_resume_step is not None and (args.kaggle_resume_step < 0 or not args.mounted_data):
         parser.error("--kaggle-resume-step must be nonnegative and requires Kaggle inputs")
+    if args.kaggle_data_revision is not None and (not args.mounted_data or len(args.run) != 1):
+        parser.error("--kaggle-data-revision requires a single mounted data run")
     if args.append_mounted_runs and (args.kaggle_resume_step is None or args.sft):
         parser.error("--append-mounted-runs requires a mounted pretraining resume")
     if args.mounted_data and (args.resume_from or args.data_revision):

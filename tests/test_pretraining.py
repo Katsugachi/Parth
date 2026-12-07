@@ -106,6 +106,10 @@ class PretrainingTest(unittest.TestCase):
             store = LocalCheckpoints(output)
             with patch("parth.train.pretrain.resolve_mounted", return_value=(
                     [SourceRun([[0, 1]])], {"teacher": "revision"}, (2048, "digest", 32768))):
+                args.kaggle_data_revision = "pilot"
+                with self.assertRaisesRegex(ValueError, "mounted corpus revision"):
+                    prepare(args, store)
+                args.kaggle_data_revision = "revision"
                 first, _ = prepare(args, store)
                 self.assertEqual(first.base.read_bytes(), b"base weights")
                 state.write_bytes(b"step four weights and optimizer")
@@ -359,7 +363,7 @@ class PretrainingTest(unittest.TestCase):
             manifest.write_text(json.dumps({
                 "format": "parth-uint16-v1", "dtype": "<u2", "sequence_length": 2048, "total_tokens": 81_920,
                 "shards": [{"tokens": 81_920, "file": "shard-00000.bin"}], "tokenizer": {"file": "tokenizer.json"},
-                "distillation": "sequence-level-next-token", "kaggle_mirror": {"run": "teacher"},
+                "distillation": "sequence-level-next-token", "kaggle_mirror": {"run": "teacher", "revision": "packed"},
             }))
             args = SimpleNamespace(
                 workspace=Path(directory), backend="tpu", tokens=114_688, run=["teacher"], data_manifest=manifest,
@@ -389,6 +393,7 @@ class PretrainingTest(unittest.TestCase):
             first, second = push.call_args_list
             for call in (first, second):
                 self.assertEqual(call.args[2][call.args[2].index("--max-steps") + 1], "5")
+                self.assertEqual(call.args[2][call.args[2].index("--kaggle-data-revision") + 1], "packed")
             self.assertEqual((first.args[-1], second.args[-1]), (None, 1))
             self.assertEqual(first.kwargs["base_kernel"], "owner/base")
             self.assertNotIn("base_kernel", second.kwargs)
