@@ -22,10 +22,22 @@ from parth.data.shards import DTYPE, ShardWriter, sha256_file
 from parth.data.sources import EOS, MAX_DOCUMENT_CHARS, SPECIAL_TOKENS, SOURCES, Source
 from parth.train.throughput import Decoder
 
-TEACHERS = ("MiniCPM4", "Qwen3-30B-A3B")
-PROSE = Source("ultrafineweb-l3-en-multi-style", "openbmb/Ultra-FineWeb-L3",
-               "bc3b1ba986fcaef6871b9790a413b16267c2de0f", "data/ultrafineweb_en_l3/multi_style",
-               "content", 55, "apache-2.0")
+TEACHERS = ("Qwen3-30B-A3B-Instruct-2507",)
+PROSE = Source("nemotron-wiki-rewrite", "nvidia/Nemotron-Pretraining-Specialized-v1",
+               "e66d69f57fdc95d4b50506e3968debb0e0cd74af", "Nemotron-Pretraining-Wiki-Rewrite",
+               "text", 55, "cc-by-sa-4.0,gfdl-1.3")
+PROSE_ATTRIBUTION = {
+    "title": "Nemotron-Pretraining-Wiki-Rewrite",
+    "creators": ["NVIDIA Corporation", "English Wikipedia contributors"],
+    "source_url": f"https://huggingface.co/datasets/{PROSE.repo}/tree/{PROSE.revision}/{PROSE.directory}",
+    "source_card": f"https://huggingface.co/datasets/{PROSE.repo}/blob/{PROSE.revision}/README.md",
+    "upstream": "https://en.wikipedia.org/",
+    "licenses": {
+        "CC BY-SA 4.0": "https://creativecommons.org/licenses/by-sa/4.0/",
+        "GFDL 1.3": "https://www.gnu.org/licenses/fdl-1.3.html",
+    },
+    "changes": "NVIDIA rewrote the Wikipedia articles. Parth selected, filtered, tokenized and packed the result.",
+}
 WEB = Source(SOURCES[0].name, SOURCES[0].repo, SOURCES[0].revision, SOURCES[0].directory,
              SOURCES[0].column, 35, SOURCES[0].license)
 MATH = Source("ultradata-math-web", SOURCES[2].repo, SOURCES[2].revision,
@@ -188,6 +200,7 @@ def build(output, tokenizer_path, run, tokens, length=Decoder().length, *, scale
         "tokenizer": {"file": tokenizer_file.name, "sha256": sha256_file(tokenizer_file),
                       "vocab_size": Decoder().vocab, "special_tokens": special},
         "teachers": TEACHERS, "distillation": "sequence-level-next-token",
+        "attribution": {PROSE.name: PROSE_ATTRIBUTION},
         "sources": [dict(asdict(source), tokens=used[source], files_opened=opened[source],
                          documents=dict(counts[source]), teachers=TEACHERS if source == PROSE else ())
                     for source in plan],
