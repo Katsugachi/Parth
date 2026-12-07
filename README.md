@@ -279,7 +279,9 @@ Mirror the packed output with `scripts.mirror_kaggle_data --run`,
 Start the separate TPU chain with `scripts.chain_kaggle_pretrain tpu --distill`,
 the mirror slugs, `--base-run tpu-main-30b-native --base-step 1831054`, a
 completed Kaggle base kernel reference, and `--base-sha256` from the pinned
-HF checkpoint. Use a new `--checkpoint-run` and workspace. `--submit-only`
+HF checkpoint. Use a new `--checkpoint-run` and workspace. Set
+`--checkpoint-branch` to an existing HF branch to keep the archive off main.
+`--submit-only`
 records the submitted version and exits after one status confirmation. Run
 again without it to archive to HF and chain from the pinned prior output
 rather than reloading the base.

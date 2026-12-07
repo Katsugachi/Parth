@@ -8,7 +8,7 @@ from unittest.mock import patch
 import numpy as np
 
 from parth.data.overlap import PackedOverlap
-from parth.data.shards import DTYPE, ShardWriter
+from parth.data.shards import DTYPE, ShardWriter, sha256_file
 from parth.data.sources import SOURCES, plan_files
 from parth.train.checkpoint import Checkpoints
 from parth.train.data import Batches, resolve_mounted
@@ -230,6 +230,22 @@ class PretrainingTest(unittest.TestCase):
             self.assertEqual([op.path_in_repo for op in call["operations"]],
                              ["runs/pilot/step-000000002.pt", "runs/pilot/latest.json"])
             self.assertEqual(store.revision, "child")
+
+    def test_checkpoint_branch_pins_reads_and_targets_writes(self):
+        with (tempfile.TemporaryDirectory() as directory, patch("parth.train.checkpoint.HfApi") as api,
+              patch("parth.train.checkpoint.hf_hub_download") as download):
+            api.return_value.model_info.return_value = SimpleNamespace(private=True, sha="branch-parent")
+            api.return_value.create_commit.return_value = SimpleNamespace(oid="branch-child")
+            state = Path(directory) / "current.pt"
+            state.write_bytes(b"state")
+            download.return_value = str(state)
+            store = Checkpoints("owner/repo", branch="experiment")
+            store.download({"state": "runs/pilot/step-000000002.pt", "sha256": sha256_file(state)}, directory)
+            store.save("pilot", {"backend": "cuda", "step": 2, "row": 4, "loss": 3}, state)
+            api.return_value.model_info.assert_called_once_with("owner/repo", revision="experiment")
+            self.assertEqual(download.call_args.kwargs["revision"], "branch-parent")
+            call = api.return_value.create_commit.call_args.kwargs
+            self.assertEqual((call["revision"], call["parent_commit"]), ("experiment", "branch-parent"))
 
     def test_mounted_run_assembles_all_pieces_without_a_download(self):
         with tempfile.TemporaryDirectory() as directory:

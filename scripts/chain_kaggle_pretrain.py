@@ -62,6 +62,10 @@ def await_session(ref, logfile):
         raise RuntimeError(f"{status}; see {logfile}")
 
 
+def checkpoint_store(args):
+    return Checkpoints(args.checkpoint_repo, branch=getattr(args, "checkpoint_branch", None))
+
+
 def archive(ref, args, previous, limit):
     with TemporaryDirectory(dir=args.workspace) as directory:
         path = Path(directory)
@@ -75,7 +79,7 @@ def archive(ref, args, previous, limit):
                 or not previous < meta["step"] <= limit or not valid_cursor(meta)
                 or sha256_file(state) != meta["sha256"]):
             raise ValueError(f"invalid or non-advancing checkpoint from {ref}")
-        store = Checkpoints(args.checkpoint_repo)
+        store = checkpoint_store(args)
         saved = store.latest(args.checkpoint_run)
         saved_step = saved["step"] if saved is not None else 0
         if saved_step == previous:
@@ -122,7 +126,8 @@ def run(args):
     length = Decoder().length
     resume_dataset = getattr(args, "resume_dataset", None)
     controls = {"workspace", "stop_after_version", "max_sessions", "submit_only"}
-    optional = {"base_run", "base_step", "base_kernel", "base_sha256", "peak_lr", "resume_dataset"}
+    optional = {"base_run", "base_step", "base_kernel", "base_sha256", "peak_lr", "resume_dataset",
+                "checkpoint_branch"}
     configuration = {key: value for key, value in vars(args).items()
                      if key not in controls and not (key in optional and value is None)
                      and not (key in ("append_mounted_runs", "distill") and not value)}
@@ -133,7 +138,7 @@ def run(args):
         if progress["configuration"] != configuration and not can_extend(progress, configuration):
             raise ValueError("driver arguments do not match saved chain")
     elif resume_dataset:
-        seed = Checkpoints(args.checkpoint_repo).latest(args.checkpoint_run)
+        seed = checkpoint_store(args).latest(args.checkpoint_run)
         if (seed is None or seed["backend"] != args.backend or seed["batch_rows"] != batch_rows
                 or seed["data"]["runs"] != args.run or not valid_cursor(seed)):
             raise ValueError("resume dataset requires a matching durable checkpoint")
@@ -173,7 +178,7 @@ def run(args):
             if intent is None and should_pause():
                 return
             if previous == 0 and intent is None and not resume_dataset:
-                saved = Checkpoints(args.checkpoint_repo).latest(args.checkpoint_run)
+                saved = checkpoint_store(args).latest(args.checkpoint_run)
                 if saved is not None:
                     raise ValueError("existing checkpoint run: reuse its workspace or choose a new --checkpoint-run")
             version, status, marker = latest_kernel(kernel)
@@ -257,6 +262,7 @@ def main():
     parser.add_argument("--dataset-source", action="append", required=True)
     parser.add_argument("--checkpoint-run", required=True)
     parser.add_argument("--checkpoint-repo", default="Katsugachi/parth-ckpt")
+    parser.add_argument("--checkpoint-branch", help="Existing HF branch for durable checkpoints")
     parser.add_argument("--session-seconds", type=int, default=31_200)
     parser.add_argument("--checkpoint-seconds", type=int, default=1800)
     parser.add_argument("--timeout", type=int, default=32_400)
