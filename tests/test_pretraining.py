@@ -355,8 +355,14 @@ class PretrainingTest(unittest.TestCase):
 
     def test_tpu_distillation_submits_once_then_resumes_and_archives(self):
         with tempfile.TemporaryDirectory() as directory:
+            manifest = Path(directory) / "manifest.json"
+            manifest.write_text(json.dumps({
+                "format": "parth-uint16-v1", "dtype": "<u2", "sequence_length": 2048, "total_tokens": 81_920,
+                "shards": [{"tokens": 81_920, "file": "shard-00000.bin"}], "tokenizer": {"file": "tokenizer.json"},
+                "distillation": "sequence-level-next-token", "kaggle_mirror": {"run": "teacher"},
+            }))
             args = SimpleNamespace(
-                workspace=Path(directory), backend="tpu", tokens=32_768, run=["teacher"],
+                workspace=Path(directory), backend="tpu", tokens=114_688, run=["teacher"], data_manifest=manifest,
                 dataset_source=["owner/data"], checkpoint_run="distill", checkpoint_repo="owner/checkpoints",
                 session_seconds=320, checkpoint_seconds=180, timeout=1200, batch_per_device=1,
                 log_every=20, warmup_steps=100, distill=True, submit_only=True,
@@ -369,9 +375,11 @@ class PretrainingTest(unittest.TestCase):
                   patch("scripts.chain_kaggle_pretrain.subprocess.check_output",
                         return_value="KernelWorkerStatus.QUEUED") as status,
                   patch("scripts.chain_kaggle_pretrain.await_session") as await_session,
-                  patch("scripts.chain_kaggle_pretrain.archive", side_effect=[1, 2]) as archive):
+                  patch("scripts.chain_kaggle_pretrain.archive", side_effect=[1, 5]) as archive):
                 checkpoints.return_value.latest.return_value = None
                 run_chain(args)
+                self.assertEqual(json.loads((args.workspace / "chain.json").read_text())["configuration"]["tokens"],
+                                 81_920)
                 status.assert_called_once_with(
                     ["kaggle", "kernels", "status", "katsugachi/parth-distill-tpu/1"], text=True)
                 await_session.assert_not_called()
@@ -379,6 +387,8 @@ class PretrainingTest(unittest.TestCase):
                 args.submit_only = False
                 run_chain(args)
             first, second = push.call_args_list
+            for call in (first, second):
+                self.assertEqual(call.args[2][call.args[2].index("--max-steps") + 1], "5")
             self.assertEqual((first.args[-1], second.args[-1]), (None, 1))
             self.assertEqual(first.kwargs["base_kernel"], "owner/base")
             self.assertNotIn("base_kernel", second.kwargs)

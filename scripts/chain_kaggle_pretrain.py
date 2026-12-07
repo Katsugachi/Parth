@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from scripts.push_kaggle_pretrain import DISTILL_KERNELS, KERNELS, SFT_KERNELS, SUBMISSION_PREFIX, push
 
+from parth.data.manifest import parse_manifest
 from parth.data.shards import sha256_file
 from parth.train.checkpoint import Checkpoints
 from parth.train.local_checkpoint import POINTER, read_checkpoint, valid_cursor
@@ -113,6 +114,21 @@ def completed_session_count(progress):
     return None
 
 
+def distillation_budget(args, journal, length):
+    manifest_path = getattr(args, "data_manifest", None)
+    if manifest_path is None:
+        if journal.exists():
+            return args.tokens
+        raise ValueError("a new distillation chain requires --data-manifest for the mirrored corpus")
+    manifest = parse_manifest(manifest_path)
+    if (manifest.get("distillation") != "sequence-level-next-token"
+            or manifest.get("objective") is not None
+            or manifest["sequence_length"] != length
+            or args.run != [manifest.get("kaggle_mirror", {}).get("run")]):
+        raise ValueError("--data-manifest must match the distillation run and model sequence length")
+    return min(args.tokens, manifest["total_tokens"])
+
+
 def run(args):
     distill = getattr(args, "distill", False)
     from_base = bool(getattr(args, "base_run", None))
@@ -124,13 +140,15 @@ def run(args):
     kernel = (DISTILL_KERNELS if distill else SFT_KERNELS if from_base else KERNELS)[args.backend]
     batch_rows = args.batch_per_device * (2 if args.backend == "cuda" else 8)
     length = Decoder().length
+    tokens = distillation_budget(args, journal, length) if distill else args.tokens
     resume_dataset = getattr(args, "resume_dataset", None)
-    controls = {"workspace", "stop_after_version", "max_sessions", "submit_only"}
+    controls = {"workspace", "stop_after_version", "max_sessions", "submit_only", "data_manifest"}
     optional = {"base_run", "base_step", "base_kernel", "base_sha256", "peak_lr", "resume_dataset",
                 "checkpoint_branch"}
     configuration = {key: value for key, value in vars(args).items()
                      if key not in controls and not (key in optional and value is None)
                      and not (key in ("append_mounted_runs", "distill") and not value)}
+    configuration["tokens"] = tokens
     progress = {"configuration": configuration, "completed_step": 0, "pending_version": None,
                 "completed_sessions": 0}
     if journal.exists():
@@ -144,7 +162,7 @@ def run(args):
             raise ValueError("resume dataset requires a matching durable checkpoint")
         progress.update(completed_step=seed["step"], row_offset=seed.get("row_offset", 0))
     row_offset = progress.get("row_offset", 0)
-    limit = (args.tokens // length - row_offset) // batch_rows
+    limit = (tokens // length - row_offset) // batch_rows
     if limit < 1:
         raise ValueError("token budget must fit at least one global batch")
 
@@ -258,6 +276,7 @@ def main():
     parser.add_argument("backend", choices=KERNELS)
     parser.add_argument("--workspace", type=Path, required=True)
     parser.add_argument("--tokens", type=int, required=True)
+    parser.add_argument("--data-manifest", type=Path, help="Local manifest of the mirrored distillation corpus")
     parser.add_argument("--run", action="append", required=True)
     parser.add_argument("--dataset-source", action="append", required=True)
     parser.add_argument("--checkpoint-run", required=True)
@@ -290,6 +309,10 @@ def main():
         parser.error("weight initialization needs both --base-run and positive --base-step")
     if args.distill and (args.backend not in DISTILL_KERNELS or not args.base_run or not args.base_sha256):
         parser.error("--distill requires TPU and --base-run, --base-step and --base-sha256")
+    if args.data_manifest and not args.distill:
+        parser.error("--data-manifest requires --distill")
+    if args.distill and not args.data_manifest and not (args.workspace / "chain.json").is_file():
+        parser.error("a new distillation chain requires --data-manifest for the mirrored corpus")
     if args.base_sha256 and not args.distill:
         parser.error("--base-sha256 requires --distill")
     if args.base_kernel and not args.base_run:

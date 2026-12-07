@@ -271,15 +271,16 @@ The manifest records the source revisions, filter counts, teacher and actual
 token mixture. Keep the base mount unchanged; save each experiment separately.
 
 For a ~3B-token TPU run, pass `--scaled --tokens 3000000000` to the
-builder. Both budgets write only complete blocks at the 55/35/10 ratio. If a
-source runs out, use the actual token count recorded in the manifest.
+builder. Both budgets write only complete blocks at the 55/35/10 ratio.
 Mirror the packed output with `scripts.mirror_kaggle_data --run`,
 `--source` and the manifest's `kaggle_mirror.revision`.
 
 Start the separate TPU chain with `scripts.chain_kaggle_pretrain tpu --distill`,
-the mirror slugs, `--base-run tpu-main-30b-native --base-step 1831054`, a
+the mirror slugs, `--data-manifest /path/to/manifest.json`,
+`--base-run tpu-main-30b-native --base-step 1831054`, a
 completed Kaggle base kernel reference, and `--base-sha256` from the pinned
-HF checkpoint. Use a new `--checkpoint-run` and workspace. Set
+HF checkpoint. The chain caps `--tokens` at the actual packed size before
+rounding to full TPU batches. Use a new `--checkpoint-run` and workspace. Set
 `--checkpoint-branch` to an existing HF branch to keep the archive off main.
 `--submit-only`
 records the submitted version and exits after one status confirmation. Run
