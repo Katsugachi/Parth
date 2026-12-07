@@ -11,12 +11,28 @@ from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
 
 from parth.data.decontam import build_matcher
-from parth.data.sources import SPECIAL_TOKENS
+from parth.data.sources import EOS, SPECIAL_TOKENS
 from parth.train.data import resolve_mounted
 from scripts import build_distillation_data as distill
 
 
 class DistillationDataTest(unittest.TestCase):
+    def test_source_cutoff_ends_the_document_and_does_not_replay_its_tail(self):
+        vocab = {word: i for i, word in enumerate([EOS, "[UNK]", "first", "next", "web", "math"])}
+        tokenizer = Tokenizer(WordLevel(vocab, unk_token="[UNK]"))
+        tokenizer.pre_tokenizer = Whitespace()
+        streams = {
+            distill.PROSE: iter(["first " * 23, "next " * 21]),
+            distill.WEB: iter(["web " * 13] * 2),
+            distill.MATH: iter(["math " * 3] * 2),
+        }
+        rows = []
+        used, total = distill.pack_mix(tokenizer, streams, SimpleNamespace(append=rows.append), 80, 40)
+        self.assertEqual((total, list(used.values())), (80, [44, 28, 8]))
+        self.assertEqual(rows[0][:22].tolist(), [vocab["first"]] * 21 + [vocab[EOS]])
+        self.assertEqual(rows[1][:22].tolist(), [vocab["next"]] * 21 + [vocab[EOS]])
+        self.assertEqual(rows[1][22:].tolist(), rows[0][22:].tolist())
+
     def test_scaled_pack_deduplicates_across_sources_and_keeps_exact_proportions(self):
         vocab = {word: i for i, word in enumerate([*SPECIAL_TOKENS, "[UNK]", "teacher", "web", "math", "same"])}
         tokenizer = Tokenizer(WordLevel(vocab, unk_token="[UNK]"))

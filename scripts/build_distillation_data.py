@@ -144,8 +144,14 @@ def pack_mix(tokenizer, streams, writer, total, block):
                     if ids is None:
                         return used, emitted
                 size = min(needed, len(ids))
-                pieces.append(ids[:size])
-                buffers[source] = ids[size:]
+                piece = ids[:size]
+                next_token = size
+                if size == needed and piece[-1] != eos:
+                    piece = piece.copy()
+                    piece[-1] = eos
+                    next_token += int(np.argmax(ids[size:] == eos)) + 1
+                pieces.append(piece)
+                buffers[source] = ids[next_token:]
                 delta[source] += size
                 needed -= size
         writer.append(np.concatenate(pieces))
