@@ -4,12 +4,10 @@ import json
 import re
 from collections import Counter
 from dataclasses import asdict
-from functools import lru_cache
 from heapq import nsmallest
 from itertools import islice
 from pathlib import Path
 from time import perf_counter
-from zlib import crc32
 
 import numpy as np
 import pyarrow.parquet as pq
@@ -49,11 +47,6 @@ def source_plan():
     return plan
 
 
-@lru_cache(maxsize=65_536)
-def anchor(word):
-    return crc32(word.encode()) & 15 == 0
-
-
 class ReplayOverlap:
     def __init__(self):
         self.index = {PROSE: {}, WEB: {}}
@@ -65,7 +58,7 @@ class ReplayOverlap:
         tokens = words(text)
         shingles = {
             hashlib.blake2b(" ".join(tokens[i:i + 7]).encode(), digest_size=8).digest()
-            for i in range(len(tokens) - 6) if len(tokens) < 64 or anchor(tokens[i])
+            for i in range(len(tokens) - 6)
         }
         signature = nsmallest(16, shingles)
         other = WEB if source == PROSE else PROSE

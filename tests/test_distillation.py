@@ -65,6 +65,14 @@ class DistillationDataTest(unittest.TestCase):
                 self.assertTrue(index.duplicate(later, rewrite))
                 self.assertFalse(index.duplicate(later, unrelated))
 
+    def test_cross_source_overlap_survives_one_word_at_sampling_boundary(self):
+        tokens = "an ordinary passage about rivers and small boats".split() * 8
+        for first, second in ((tokens[:-1], tokens), (tokens, tokens[:-1])):
+            with self.subTest(first_words=len(first)):
+                index = distill.ReplayOverlap()
+                self.assertFalse(index.duplicate(distill.PROSE, " ".join(first)))
+                self.assertTrue(index.duplicate(distill.WEB, " ".join(second)))
+
     def test_packs_only_filtered_prose_and_records_teacher_and_replay(self):
         benchmark = "one two three four five six seven eight nine ten eleven twelve thirteen"
         clean = "An ordinary article describes a quiet neighborhood"
