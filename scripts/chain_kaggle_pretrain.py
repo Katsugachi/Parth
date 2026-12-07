@@ -118,7 +118,11 @@ def distillation_budget(args, progress, length):
     manifest_path = getattr(args, "data_manifest", None)
     if manifest_path is None:
         if progress is not None:
-            return args.tokens, progress["configuration"].get("mounted_data_revision")
+            config = progress["configuration"]
+            saved = config["tokens"]
+            if args.tokens not in (saved, progress.get("requested_tokens", saved)):
+                raise ValueError("driver arguments do not match saved chain")
+            return saved, config.get("mounted_data_revision")
         raise ValueError("a new distillation chain requires --data-manifest for the mirrored corpus")
     manifest = parse_manifest(manifest_path)
     mirror = manifest.get("kaggle_mirror", {})
@@ -159,6 +163,8 @@ def run(args):
     else:
         progress = {"configuration": configuration, "completed_step": 0, "pending_version": None,
                     "completed_sessions": 0}
+        if tokens != args.tokens:
+            progress["requested_tokens"] = args.tokens
         if resume_dataset:
             seed = checkpoint_store(args).latest(args.checkpoint_run)
             if (seed is None or seed["backend"] != args.backend or seed["batch_rows"] != batch_rows

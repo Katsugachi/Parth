@@ -280,7 +280,9 @@ the mirror slugs, `--data-manifest /path/to/manifest.json`,
 `--base-run tpu-main-30b-native --base-step 1831054`, a
 completed Kaggle base kernel reference, and `--base-sha256` from the pinned
 HF checkpoint. The chain caps `--tokens` at the actual packed size before
-rounding to full TPU batches. Use a new `--checkpoint-run` and workspace. Set
+rounding to full TPU batches and verifies the mounted revision against the
+manifest. Resuming the same workspace reuses that revision and cap without
+needing the manifest again. Use a new `--checkpoint-run` and workspace. Set
 `--checkpoint-branch` to an existing HF branch to keep the archive off main.
 `--submit-only`
 records the submitted version and exits after one status confirmation. Run

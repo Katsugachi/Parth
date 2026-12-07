@@ -389,6 +389,7 @@ class PretrainingTest(unittest.TestCase):
                 await_session.assert_not_called()
                 archive.assert_not_called()
                 args.submit_only = False
+                args.data_manifest = None
                 run_chain(args)
             first, second = push.call_args_list
             for call in (first, second):
