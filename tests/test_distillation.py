@@ -11,12 +11,68 @@ from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
 
 from parth.data.decontam import build_matcher
-from parth.data.sources import SPECIAL_TOKENS
+from parth.data.sources import EOS, SPECIAL_TOKENS
 from parth.train.data import resolve_mounted
 from scripts import build_distillation_data as distill
 
 
 class DistillationDataTest(unittest.TestCase):
+    def test_source_cutoff_ends_the_document_and_does_not_replay_its_tail(self):
+        vocab = {word: i for i, word in enumerate([EOS, "[UNK]", "first", "next", "web", "math"])}
+        tokenizer = Tokenizer(WordLevel(vocab, unk_token="[UNK]"))
+        tokenizer.pre_tokenizer = Whitespace()
+        streams = {
+            distill.PROSE: iter(["first " * 23, "next " * 21]),
+            distill.WEB: iter(["web " * 13] * 2),
+            distill.MATH: iter(["math " * 3] * 2),
+        }
+        rows = []
+        used, total = distill.pack_mix(tokenizer, streams, SimpleNamespace(append=rows.append), 80, 40)
+        self.assertEqual((total, list(used.values())), (80, [44, 28, 8]))
+        self.assertEqual(rows[0][:22].tolist(), [vocab["first"]] * 21 + [vocab[EOS]])
+        self.assertEqual(rows[1][:22].tolist(), [vocab["next"]] * 21 + [vocab[EOS]])
+        self.assertEqual(rows[1][22:].tolist(), rows[0][22:].tolist())
+
+    def test_scaled_pack_deduplicates_across_sources_and_keeps_exact_proportions(self):
+        vocab = {word: i for i, word in enumerate([*SPECIAL_TOKENS, "[UNK]", "teacher", "web", "math", "same"])}
+        tokenizer = Tokenizer(WordLevel(vocab, unk_token="[UNK]"))
+        tokenizer.pre_tokenizer = Whitespace()
+        plan = {source: [f"{source.name}.parquet"] for source in (distill.PROSE, distill.WEB, distill.MATH)}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "tokenizer.json"
+            tokenizer.save(str(path))
+            for (spec, (name,)), word in zip(plan.items(), ("teacher", "web", "math")):
+                docs = ["same"] if word == "teacher" else ["  same  "]
+                docs += [" ".join([word] * count) for count in range(8, 90)]
+                pq.write_table(pa.table({spec.column: docs}), root / name)
+            with (patch.object(distill, "source_plan", return_value=plan),
+                  patch.object(distill, "Decoder", return_value=SimpleNamespace(vocab=len(vocab))),
+                  patch.object(distill, "hf_hub_download", side_effect=lambda repo, file, **kw: root / file),
+                  patch.object(distill, "load_matcher", return_value=(build_matcher([]), []))):
+                manifest = distill.build(root / "out", path, "scaled-test", 80, 2, scaled=True)
+            self.assertEqual([row["tokens"] for row in manifest["sources"]], [44, 28, 8])
+            self.assertEqual([row["documents"].get("duplicates", 0) for row in manifest["sources"]], [0, 1, 1])
+
+    def test_cross_source_overlap_rejects_later_document_in_either_order(self):
+        article = "Ocean tides rise and fall regularly under forces exerted by the moon and the sun on Earth"
+        rewrite = f"An introduction: {article.upper()}. They shape coastal ecosystems."
+        unrelated = "This report describes how a school library can select new books and organize public workshops."
+        for loaded, later in ((distill.PROSE, distill.WEB), (distill.WEB, distill.PROSE)):
+            with self.subTest(loaded=loaded.name):
+                index = distill.ReplayOverlap()
+                self.assertFalse(index.duplicate(loaded, article))
+                self.assertTrue(index.duplicate(later, rewrite))
+                self.assertFalse(index.duplicate(later, unrelated))
+
+    def test_cross_source_overlap_survives_one_word_at_sampling_boundary(self):
+        tokens = "an ordinary passage about rivers and small boats".split() * 8
+        for first, second in ((tokens[:-1], tokens), (tokens, tokens[:-1])):
+            with self.subTest(first_words=len(first)):
+                index = distill.ReplayOverlap()
+                self.assertFalse(index.duplicate(distill.PROSE, " ".join(first)))
+                self.assertTrue(index.duplicate(distill.WEB, " ".join(second)))
+
     def test_packs_only_filtered_prose_and_records_teacher_and_replay(self):
         benchmark = "one two three four five six seven eight nine ten eleven twelve thirteen"
         clean = "An ordinary article describes a quiet neighborhood"
@@ -24,23 +80,21 @@ class DistillationDataTest(unittest.TestCase):
         vocabulary = {word: i for i, word in enumerate([*SPECIAL_TOKENS, "[UNK]", *clean.split()])}
         tokenizer = Tokenizer(WordLevel(vocabulary, unk_token="[UNK]"))
         tokenizer.pre_tokenizer = Whitespace()
-        files = {source: (f"{source.name}.parquet",) for source in distill.FILES}
-        per_source = len(clean.split()) + 1
+        files = {source: (f"{source.name}.parquet",) for source in (distill.PROSE, distill.WEB, distill.MATH)}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             path = root / "tokenizer.json"
             tokenizer.save(str(path))
-            for spec, (name,) in files.items():
-                pq.write_table(pa.table({spec.column: [clean, benchmark, quiz, "<|eos|>"]}), root / name)
-            with (patch.object(distill, "FILES", files),
+            for index, (spec, (name,)) in enumerate(files.items()):
+                docs = [f"{clean} {index}-{row}" for row in range(8)]
+                pq.write_table(pa.table({spec.column: [*docs, benchmark, quiz, "<|eos|>"]}), root / name)
+            with (patch.object(distill, "source_plan", return_value=files),
                   patch.object(distill, "Decoder", return_value=SimpleNamespace(vocab=len(vocabulary))),
                   patch.object(distill, "hf_hub_download", side_effect=lambda repo, file, **kw: root / file),
                   patch.object(distill, "load_matcher", return_value=(build_matcher([benchmark]), []))):
-                manifest = distill.build(root / "out", path, "teacher-test", per_source * len(files), per_source)
+                manifest = distill.build(root / "out", path, "teacher-test", 40, 1)
             runs, _, _ = resolve_mounted(root, ["teacher-test"])
-            self.assertEqual(runs[0].load_shard(0, root).tolist(),
-                             [[vocabulary[word] for word in clean.split()] + [vocabulary["<|eos|>"]]] * len(files))
-            self.assertEqual([row["teacher"] for row in manifest["sources"]],
-                             [distill.TEACHER, distill.TEACHER, None, None])
-            self.assertTrue(all(row["documents"] == dict(seen=4, kept=1, overlap=1, quiz=1, invalid=1)
+            self.assertEqual(runs[0].load_shard(0, root).shape, (40, 1))
+            self.assertEqual([row["teachers"] for row in manifest["sources"]], [distill.TEACHERS, (), ()])
+            self.assertTrue(all(row["documents"] == dict(seen=11, kept=8, overlap=1, quiz=1, invalid=1)
                                 for row in manifest["sources"]))

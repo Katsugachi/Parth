@@ -4,43 +4,87 @@ import json
 import re
 from collections import Counter
 from dataclasses import asdict
+from heapq import nsmallest
+from itertools import islice
 from pathlib import Path
 from time import perf_counter
 
+import numpy as np
 import pyarrow.parquet as pq
-from huggingface_hub import hf_hub_download
+from huggingface_hub import HfApi, hf_hub_download
 from tokenizers import Tokenizer
 
-from parth.data.build import pack
-from parth.data.decontam import NGRAM, contains_overlap, load_matcher
+from parth.data.decontam import NGRAM, contains_overlap, load_matcher, words
 from parth.data.manifest import run_prefix
-from parth.data.shards import ShardWriter, sha256_file
-from parth.data.sources import MAX_DOCUMENT_CHARS, SPECIAL_TOKENS, SOURCES, Source
+from parth.data.shards import DTYPE, ShardWriter, sha256_file
+from parth.data.sources import EOS, MAX_DOCUMENT_CHARS, SPECIAL_TOKENS, SOURCES, Source
 from parth.train.throughput import Decoder
 
-TEACHER = "mistralai/Mixtral-8x7B-Instruct-v0.1"
-COSMOPEDIA = "0ae6ec63f91742bd2d1eaef4f02232c55d719385"
-SYNTHETIC = tuple(Source(
-    f"cosmopedia-{name}", "HuggingFaceTB/cosmopedia", COSMOPEDIA, f"data/{name}", "text", weight, "apache-2.0",
-) for name, weight in (("openstax", 30), ("wikihow", 25)))
+TEACHERS = ("MiniCPM4", "Qwen3-30B-A3B")
+PROSE = Source("ultrafineweb-l3-en-multi-style", "openbmb/Ultra-FineWeb-L3",
+               "bc3b1ba986fcaef6871b9790a413b16267c2de0f", "data/ultrafineweb_en_l3/multi_style",
+               "content", 55, "apache-2.0")
 WEB = Source(SOURCES[0].name, SOURCES[0].repo, SOURCES[0].revision, SOURCES[0].directory,
              SOURCES[0].column, 35, SOURCES[0].license)
 MATH = Source("ultradata-math-web", SOURCES[2].repo, SOURCES[2].revision,
               "data/UltraData-Math-L1/CC-MAIN-2014-15", "content", 10, "apache-2.0")
-FILES = {
-    **{source: tuple(f"{source.directory}/train-{i:05d}-of-00002.parquet" for i in range(2))
-       for source in SYNTHETIC},
-    WEB: tuple(f"{WEB.directory}/ultrafineweb-en-part-{i:04d}-of-2048.parquet" for i in range(1, 5)),
-    MATH: tuple(f"{MATH.directory}/UltraData-Math-L1-CC-MAIN-2014-15-part-{i:04d}-of-15.parquet"
-                for i in range(1, 5)),
-}
 QUIZ = re.compile(
     r"(?im)^\s*(?:\#{1,6}\s*|\*{0,2})"
     r"(?:(?:question|answer)\s*(?:\d+\s*)?[:.]|[A-D][.)]\s+|(?:practice\s+)?quiz\b)"
 )
 
 
-def documents(source, files, matcher, counts, opened):
+def source_plan():
+    api = HfApi()
+    plan = {}
+    for source in (PROSE, WEB, MATH):
+        files = sorted(entry.path for entry in api.list_repo_tree(
+            source.repo, path_in_repo=source.directory, revision=source.revision, repo_type="dataset",
+        ) if entry.path.endswith(".parquet"))
+        if not files:
+            raise ValueError(f"no pinned parquet files for {source.name}")
+        plan[source] = files
+    return plan
+
+
+class ReplayOverlap:
+    def __init__(self):
+        self.index = {PROSE: {}, WEB: {}}
+        self.lengths = {PROSE: [], WEB: []}
+
+    def duplicate(self, source, text):
+        if source not in self.index:
+            return False
+        tokens = words(text)
+        shingles = {
+            hashlib.blake2b(" ".join(tokens[i:i + 7]).encode(), digest_size=8).digest()
+            for i in range(len(tokens) - 6)
+        }
+        signature = nsmallest(16, shingles)
+        other = WEB if source == PROSE else PROSE
+        matches = Counter()
+        for key in signature:
+            docs = self.index[other].get(key)
+            if docs is not None:
+                matches.update(docs if isinstance(docs, list) else (docs,))
+        if any(count >= 3 and 5 * count >= 3 * min(len(signature), self.lengths[other][doc])
+               for doc, count in matches.items()):
+            return True
+        doc = len(self.lengths[source])
+        self.lengths[source].append(len(signature))
+        index = self.index[source]
+        for key in signature:
+            previous = index.get(key)
+            if previous is None:
+                index[key] = doc
+            elif isinstance(previous, list):
+                previous.append(doc)
+            else:
+                index[key] = [previous, doc]
+        return False
+
+
+def documents(source, files, matcher, counts, opened, seen, overlap):
     for file in files:
         path = hf_hub_download(source.repo, file, repo_type="dataset", revision=source.revision, token=False)
         opened.append(file)
@@ -55,14 +99,67 @@ def documents(source, files, matcher, counts, opened):
                 elif contains_overlap(matcher, text):
                     counts["overlap"] += 1
                 else:
+                    digest = hashlib.sha256(" ".join(text.split()).encode()).digest()
+                    if digest in seen:
+                        counts["duplicates"] += 1
+                        continue
+                    if overlap.duplicate(source, text):
+                        counts["replay_near_duplicates"] += 1
+                        continue
+                    seen.add(digest)
                     counts["kept"] += 1
                     yield text
 
 
-def build(output, tokenizer_path, run, tokens, length=Decoder().length):
+def source_batches(tokenizer, stream, eos):
+    while texts := list(islice(stream, 32)):
+        encoded = tokenizer.encode_batch_fast(texts, add_special_tokens=False)
+        yield np.asarray([token for item in encoded for token in (*item.ids, eos)], dtype=DTYPE)
+
+
+def pack_mix(tokenizer, streams, writer, total, block):
+    eos = tokenizer.token_to_id(EOS)
+    batches = {source: source_batches(tokenizer, stream, eos) for source, stream in streams.items()}
+    used = Counter()
+    buffers = {}
+    groups = (PROSE, WEB, MATH)
+    start = perf_counter()
+    emitted = 0
+    while emitted < total:
+        pieces = []
+        delta = Counter()
+        for source in groups:
+            needed = block * source.weight // 100
+            while needed:
+                ids = buffers.get(source)
+                if ids is None or not len(ids):
+                    ids = next(batches[source], None)
+                    if ids is None:
+                        return used, emitted
+                size = min(needed, len(ids))
+                piece = ids[:size]
+                next_token = size
+                if size == needed and piece[-1] != eos:
+                    piece = piece.copy()
+                    piece[-1] = eos
+                    next_token += int(np.argmax(ids[size:] == eos)) + 1
+                pieces.append(piece)
+                buffers[source] = ids[next_token:]
+                delta[source] += size
+                needed -= size
+        writer.append(np.concatenate(pieces))
+        used.update(delta)
+        emitted += block
+        if emitted % 20_480_000 == 0 or emitted == total:
+            print(f"{emitted:,}/{total:,} tokens ({emitted / (perf_counter() - start):,.0f} tok/s)", flush=True)
+    return used, emitted
+
+
+def build(output, tokenizer_path, run, tokens, length=Decoder().length, *, scaled=False):
     run_prefix(run)
-    total = tokens // length * length
-    if total < length:
+    block = 40 * length
+    total = tokens // block * block
+    if total < block:
         raise ValueError("token budget must fit at least one complete sequence")
     tokenizer = Tokenizer.from_file(str(tokenizer_path))
     special = {token: tokenizer.token_to_id(token) for token in SPECIAL_TOKENS}
@@ -73,24 +170,28 @@ def build(output, tokenizer_path, run, tokens, length=Decoder().length):
     tokenizer_file.write_bytes(tokenizer_path.read_bytes())
     print("Building benchmark overlap index", flush=True)
     matcher, inventory = load_matcher()
-    counts = {source: Counter() for source in FILES}
-    opened = {source: [] for source in FILES}
-    streams = {source: documents(source, files, matcher, counts[source], opened[source])
-               for source, files in FILES.items()}
-    with ShardWriter(output, length, 1024) as writer:
-        used, _ = pack(tokenizer, streams, writer, total, 16, perf_counter(), [])
-    if any(used[source] == 0 for source in FILES):
+    plan = source_plan()
+    counts = {source: Counter() for source in plan}
+    opened = {source: [] for source in plan}
+    seen = set()
+    overlap = ReplayOverlap()
+    streams = {source: documents(source, files, matcher, counts[source], opened[source], seen, overlap)
+               for source, files in plan.items()}
+    with ShardWriter(output, length, 16_384 if scaled else 1024) as writer:
+        used, total = pack_mix(tokenizer, streams, writer, total, block)
+    if not total:
         raise ValueError("token budget did not include all distillation sources")
     manifest = {
         "format": "parth-uint16-v1", "dtype": "<u2", "sequence_length": length, "requested_tokens": tokens,
         "total_tokens": total, "shards": writer.shards,
         "tokenizer": {"file": tokenizer_file.name, "sha256": sha256_file(tokenizer_file),
                       "vocab_size": Decoder().vocab, "special_tokens": special},
-        "teacher": TEACHER, "distillation": "sequence-level-next-token",
+        "teachers": TEACHERS, "distillation": "sequence-level-next-token",
         "sources": [dict(asdict(source), tokens=used[source], files_opened=opened[source],
-                         documents=dict(counts[source]), teacher=TEACHER if source in SYNTHETIC else None)
-                    for source in FILES],
-        "decontamination": {"words_per_ngram": NGRAM, "benchmarks": inventory, "quiz_markers_excluded": True},
+                         documents=dict(counts[source]), teachers=TEACHERS if source == PROSE else ())
+                    for source in plan],
+        "decontamination": {"words_per_ngram": NGRAM, "benchmarks": inventory, "quiz_markers_excluded": True,
+                            "replay_near_duplicates": "sampled-7-word-shingles-60pct"},
     }
     revision = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
     manifest["kaggle_mirror"] = {"run": run, "revision": revision, "start": 0, "end": len(writer.shards)}
@@ -105,8 +206,9 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--run", required=True)
     parser.add_argument("--tokens", type=int, default=16_777_216)
+    parser.add_argument("--scaled", action="store_true", help="Use larger shards for the Kaggle mirror")
     args = parser.parse_args()
-    build(args.output, args.tokenizer, args.run, args.tokens)
+    build(args.output, args.tokenizer, args.run, args.tokens, scaled=args.scaled)
 
 
 if __name__ == "__main__":

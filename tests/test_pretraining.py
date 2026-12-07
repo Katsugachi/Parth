@@ -8,7 +8,7 @@ from unittest.mock import patch
 import numpy as np
 
 from parth.data.overlap import PackedOverlap
-from parth.data.shards import DTYPE, ShardWriter
+from parth.data.shards import DTYPE, ShardWriter, sha256_file
 from parth.data.sources import SOURCES, plan_files
 from parth.train.checkpoint import Checkpoints
 from parth.train.data import Batches, resolve_mounted
@@ -106,6 +106,10 @@ class PretrainingTest(unittest.TestCase):
             store = LocalCheckpoints(output)
             with patch("parth.train.pretrain.resolve_mounted", return_value=(
                     [SourceRun([[0, 1]])], {"teacher": "revision"}, (2048, "digest", 32768))):
+                args.kaggle_data_revision = "pilot"
+                with self.assertRaisesRegex(ValueError, "mounted corpus revision"):
+                    prepare(args, store)
+                args.kaggle_data_revision = "revision"
                 first, _ = prepare(args, store)
                 self.assertEqual(first.base.read_bytes(), b"base weights")
                 state.write_bytes(b"step four weights and optimizer")
@@ -231,6 +235,22 @@ class PretrainingTest(unittest.TestCase):
                              ["runs/pilot/step-000000002.pt", "runs/pilot/latest.json"])
             self.assertEqual(store.revision, "child")
 
+    def test_checkpoint_branch_pins_reads_and_targets_writes(self):
+        with (tempfile.TemporaryDirectory() as directory, patch("parth.train.checkpoint.HfApi") as api,
+              patch("parth.train.checkpoint.hf_hub_download") as download):
+            api.return_value.model_info.return_value = SimpleNamespace(private=True, sha="branch-parent")
+            api.return_value.create_commit.return_value = SimpleNamespace(oid="branch-child")
+            state = Path(directory) / "current.pt"
+            state.write_bytes(b"state")
+            download.return_value = str(state)
+            store = Checkpoints("owner/repo", branch="experiment")
+            store.download({"state": "runs/pilot/step-000000002.pt", "sha256": sha256_file(state)}, directory)
+            store.save("pilot", {"backend": "cuda", "step": 2, "row": 4, "loss": 3}, state)
+            api.return_value.model_info.assert_called_once_with("owner/repo", revision="experiment")
+            self.assertEqual(download.call_args.kwargs["revision"], "branch-parent")
+            call = api.return_value.create_commit.call_args.kwargs
+            self.assertEqual((call["revision"], call["parent_commit"]), ("experiment", "branch-parent"))
+
     def test_mounted_run_assembles_all_pieces_without_a_download(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -336,6 +356,52 @@ class PretrainingTest(unittest.TestCase):
                 run_chain(args)
             self.assertEqual(push.call_count, 1)
             self.assertEqual(archive.call_args.args[0], "katsugachi/parth-t4-pretrain-pilot/4")
+
+    def test_tpu_distillation_submits_once_then_resumes_and_archives(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = Path(directory) / "manifest.json"
+            manifest.write_text(json.dumps({
+                "format": "parth-uint16-v1", "dtype": "<u2", "sequence_length": 2048, "total_tokens": 81_920,
+                "shards": [{"tokens": 81_920, "file": "shard-00000.bin"}], "tokenizer": {"file": "tokenizer.json"},
+                "distillation": "sequence-level-next-token", "kaggle_mirror": {"run": "teacher", "revision": "packed"},
+            }))
+            args = SimpleNamespace(
+                workspace=Path(directory), backend="tpu", tokens=114_688, run=["teacher"], data_manifest=manifest,
+                dataset_source=["owner/data"], checkpoint_run="distill", checkpoint_repo="owner/checkpoints",
+                session_seconds=320, checkpoint_seconds=180, timeout=1200, batch_per_device=1,
+                log_every=20, warmup_steps=100, distill=True, submit_only=True,
+                base_run="base", base_step=10, base_sha256="abc", base_kernel="owner/base",
+            )
+            with (patch("scripts.chain_kaggle_pretrain.push", side_effect=[1, 2]) as push,
+                  patch("scripts.chain_kaggle_pretrain.Checkpoints") as checkpoints,
+                  patch("scripts.chain_kaggle_pretrain.latest_kernel", side_effect=[
+                      (0, None, None), (1, "COMPLETE", None)]),
+                  patch("scripts.chain_kaggle_pretrain.subprocess.check_output",
+                        return_value="KernelWorkerStatus.QUEUED") as status,
+                  patch("scripts.chain_kaggle_pretrain.await_session") as await_session,
+                  patch("scripts.chain_kaggle_pretrain.archive", side_effect=[1, 5]) as archive):
+                checkpoints.return_value.latest.return_value = None
+                run_chain(args)
+                self.assertEqual(json.loads((args.workspace / "chain.json").read_text())["configuration"]["tokens"],
+                                 81_920)
+                status.assert_called_once_with(
+                    ["kaggle", "kernels", "status", "katsugachi/parth-distill-tpu/1"], text=True)
+                await_session.assert_not_called()
+                archive.assert_not_called()
+                args.submit_only = False
+                args.data_manifest = None
+                run_chain(args)
+            first, second = push.call_args_list
+            for call in (first, second):
+                self.assertEqual(call.args[2][call.args[2].index("--max-steps") + 1], "5")
+                self.assertEqual(call.args[2][call.args[2].index("--kaggle-data-revision") + 1], "packed")
+            self.assertEqual((first.args[-1], second.args[-1]), (None, 1))
+            self.assertEqual(first.kwargs["base_kernel"], "owner/base")
+            self.assertNotIn("base_kernel", second.kwargs)
+            self.assertTrue(all(call.kwargs["distill"] and "--sft" not in call.args[2]
+                                and "--base-sha256" in call.args[2] for call in (first, second)))
+            self.assertEqual([call.args[0] for call in archive.call_args_list],
+                             ["katsugachi/parth-distill-tpu/1", "katsugachi/parth-distill-tpu/2"])
 
     def test_chain_refuses_fresh_workspace_for_existing_checkpoint_run(self):
         with tempfile.TemporaryDirectory() as directory:

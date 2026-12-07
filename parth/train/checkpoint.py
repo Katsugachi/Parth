@@ -9,11 +9,14 @@ from parth.data.shards import sha256_file
 
 
 class Checkpoints:
-    def __init__(self, repo):
-        self.repo, self.api = repo, HfApi(token=True)
+    def __init__(self, repo, *, branch=None):
+        self.repo, self.api, self.branch = repo, HfApi(token=True), branch
+        ref = {"revision": branch} if branch else {}
         try:
-            info = self.api.model_info(repo)
+            info = self.api.model_info(repo, **ref)
         except RepositoryNotFoundError:
+            if branch:
+                raise
             self.api.create_repo(repo, private=True, exist_ok=True)
             info = self.api.model_info(repo)
         if not info.private:
@@ -49,6 +52,7 @@ class Checkpoints:
         latest = json.dumps(meta, sort_keys=True, allow_nan=False).encode()
         result = self.api.create_commit(
             self.repo, parent_commit=self.revision, commit_message=f"{run}: checkpoint {meta['step']}",
+            revision=self.branch,
             operations=[
                 CommitOperationAdd(path_in_repo=meta["state"], path_or_fileobj=file),
                 CommitOperationAdd(path_in_repo=f"{run_prefix(run)}/latest.json", path_or_fileobj=latest),

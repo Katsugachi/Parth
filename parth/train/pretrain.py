@@ -42,6 +42,9 @@ def prepare(args, checkpoints):
     revision = meta["data"]["revision"] if meta else args.data_revision
     if args.mounted_data:
         runs, revision, (length, tokenizer, vocab) = resolve_mounted(args.mounted_data, args.run)
+        expected_revision = getattr(args, "kaggle_data_revision", None)
+        if expected_revision is not None and revision != {args.run[0]: expected_revision}:
+            raise ValueError("mounted corpus revision does not match --kaggle-data-revision")
     else:
         runs, revision, (length, tokenizer, vocab) = resolve_runs(args.dataset, args.run, revision)
     if runs[0].manifest.get("objective") != (SFT if args.sft else None):
@@ -56,11 +59,14 @@ def prepare(args, checkpoints):
     }
     base = None
     base_run = getattr(args, "base_run", None)
+    base_sha256 = getattr(args, "base_sha256", None)
     if args.sft or base_run or (meta and "base" in meta):
         if meta:
             base_identity = meta["base"]
             if base_run and (base_identity["run"], base_identity["step"]) != (base_run, args.base_step):
                 raise ValueError("base checkpoint differs from the saved training run")
+            if base_sha256 and base_identity["sha256"] != base_sha256:
+                raise ValueError("base checkpoint checksum differs from the saved training run")
         else:
             from .local_checkpoint import LocalCheckpoints
 
@@ -72,6 +78,7 @@ def prepare(args, checkpoints):
                 parent = store.latest(base_run)
             if (not parent or parent["step"] != args.base_step or parent["backend"] != args.backend
                     or parent["model"] != asdict(model) or parent["data"]["tokenizer"] != tokenizer
+                    or (base_sha256 and parent["sha256"] != base_sha256)
                     or parent.get("objective") is not None):
                 raise ValueError("expected the pinned base checkpoint with matching model, backend and tokenizer")
             base = store.download(parent, args.scratch)
@@ -139,10 +146,12 @@ def main(argv=None):
                         help="Allow appending pinned Kaggle runs after the saved pretraining data")
     parser.add_argument("--local-checkpoints", type=Path, help="Write checkpoints to this local directory")
     parser.add_argument("--kaggle-resume-step", type=int, help="Require this checkpoint step in the Kaggle inputs")
+    parser.add_argument("--kaggle-data-revision", help="Required revision of a single mounted Kaggle data run")
     parser.add_argument("--resume-from", help="Initialize a new checkpoint run from another run's latest step")
     parser.add_argument("--sft", action="store_true", help="Train only on assistant targets")
     parser.add_argument("--base-run", help="Initialize weights from a pretraining run with a fresh optimizer and data cursor")
     parser.add_argument("--base-step", type=int, help="Required step of the base checkpoint")
+    parser.add_argument("--base-sha256", help="Required SHA-256 of the base checkpoint")
     parser.add_argument("--cpu-smoke", action="store_true", help="Use the tiny JAX CPU validation model only")
     parser.add_argument("--devices", type=int, help="Required local device count (TPU: 8, CUDA: 2)")
     parser.add_argument("--batch-per-device", type=int, default=1)
@@ -168,6 +177,8 @@ def main(argv=None):
         parser.error("--mounted-data and --local-checkpoints must be used together")
     if args.kaggle_resume_step is not None and (args.kaggle_resume_step < 0 or not args.mounted_data):
         parser.error("--kaggle-resume-step must be nonnegative and requires Kaggle inputs")
+    if args.kaggle_data_revision is not None and (not args.mounted_data or len(args.run) != 1):
+        parser.error("--kaggle-data-revision requires a single mounted data run")
     if args.append_mounted_runs and (args.kaggle_resume_step is None or args.sft):
         parser.error("--append-mounted-runs requires a mounted pretraining resume")
     if args.mounted_data and (args.resume_from or args.data_revision):
@@ -176,6 +187,8 @@ def main(argv=None):
             not args.base_run or not args.base_step or args.base_step < 1
             or args.resume_from or args.base_run == args.checkpoint_run):
         parser.error("base initialization requires a distinct --base-run with a positive --base-step")
+    if args.base_sha256 and not args.base_run:
+        parser.error("--base-sha256 requires --base-run")
     if args.cpu_smoke and (args.backend != "tpu" or not args.mounted_data):
         parser.error("--cpu-smoke requires JAX and local mounted test data")
     args.deadline = start + args.max_seconds

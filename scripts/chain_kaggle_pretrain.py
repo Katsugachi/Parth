@@ -7,8 +7,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from scripts.push_kaggle_pretrain import KERNELS, SFT_KERNELS, SUBMISSION_PREFIX, push
+from scripts.push_kaggle_pretrain import DISTILL_KERNELS, KERNELS, SFT_KERNELS, SUBMISSION_PREFIX, push
 
+from parth.data.manifest import parse_manifest
 from parth.data.shards import sha256_file
 from parth.train.checkpoint import Checkpoints
 from parth.train.local_checkpoint import POINTER, read_checkpoint, valid_cursor
@@ -30,7 +31,7 @@ def latest_kernel(kernel):
         except HTTPError as error:
             if error.response.status_code == 404:
                 return 0, None, None
-            if error.response.status_code == 403 and kernel in SFT_KERNELS.values():
+            if error.response.status_code == 403 and kernel in (*SFT_KERNELS.values(), *DISTILL_KERNELS.values()):
                 existing = subprocess.check_output(
                     ["kaggle", "kernels", "list", "--mine", "--search", request.kernel_slug, "--format", "json"],
                     text=True,
@@ -62,6 +63,10 @@ def await_session(ref, logfile):
         raise RuntimeError(f"{status}; see {logfile}")
 
 
+def checkpoint_store(args):
+    return Checkpoints(args.checkpoint_repo, branch=getattr(args, "checkpoint_branch", None))
+
+
 def archive(ref, args, previous, limit):
     with TemporaryDirectory(dir=args.workspace) as directory:
         path = Path(directory)
@@ -75,7 +80,7 @@ def archive(ref, args, previous, limit):
                 or not previous < meta["step"] <= limit or not valid_cursor(meta)
                 or sha256_file(state) != meta["sha256"]):
             raise ValueError(f"invalid or non-advancing checkpoint from {ref}")
-        store = Checkpoints(args.checkpoint_repo)
+        store = checkpoint_store(args)
         saved = store.latest(args.checkpoint_run)
         saved_step = saved["step"] if saved is not None else 0
         if saved_step == previous:
@@ -109,35 +114,65 @@ def completed_session_count(progress):
     return None
 
 
+def distillation_budget(args, progress, length):
+    manifest_path = getattr(args, "data_manifest", None)
+    if manifest_path is None:
+        if progress is not None:
+            config = progress["configuration"]
+            saved = config["tokens"]
+            if args.tokens not in (saved, progress.get("requested_tokens", saved)):
+                raise ValueError("driver arguments do not match saved chain")
+            return saved, config.get("mounted_data_revision")
+        raise ValueError("a new distillation chain requires --data-manifest for the mirrored corpus")
+    manifest = parse_manifest(manifest_path)
+    mirror = manifest.get("kaggle_mirror", {})
+    if (manifest.get("distillation") != "sequence-level-next-token"
+            or manifest.get("objective") is not None
+            or manifest["sequence_length"] != length
+            or args.run != [mirror.get("run")] or not mirror.get("revision")):
+        raise ValueError("--data-manifest must pin the distillation run and match the model sequence length")
+    return min(args.tokens, manifest["total_tokens"]), mirror["revision"]
+
+
 def run(args):
-    sft = bool(getattr(args, "base_run", None))
-    if sft and not getattr(args, "base_kernel", None):
-        raise ValueError("--base-kernel is required for the first SFT session")
+    distill = getattr(args, "distill", False)
+    from_base = bool(getattr(args, "base_run", None))
+    if from_base and not getattr(args, "base_kernel", None):
+        stage = "distillation" if distill else "SFT"
+        raise ValueError(f"--base-kernel is required for the first {stage} session")
     args.workspace.mkdir(parents=True, exist_ok=True)
     journal = args.workspace / "chain.json"
-    kernel = (SFT_KERNELS if sft else KERNELS)[args.backend]
+    progress = json.loads(journal.read_text()) if journal.exists() else None
+    kernel = (DISTILL_KERNELS if distill else SFT_KERNELS if from_base else KERNELS)[args.backend]
     batch_rows = args.batch_per_device * (2 if args.backend == "cuda" else 8)
     length = Decoder().length
+    tokens, data_revision = distillation_budget(args, progress, length) if distill else (args.tokens, None)
     resume_dataset = getattr(args, "resume_dataset", None)
-    controls = {"workspace", "stop_after_version", "max_sessions"}
-    optional = {"base_run", "base_step", "base_kernel", "peak_lr", "resume_dataset"}
+    controls = {"workspace", "stop_after_version", "max_sessions", "submit_only", "data_manifest"}
+    optional = {"base_run", "base_step", "base_kernel", "base_sha256", "peak_lr", "resume_dataset",
+                "checkpoint_branch"}
     configuration = {key: value for key, value in vars(args).items()
                      if key not in controls and not (key in optional and value is None)
-                     and not (key == "append_mounted_runs" and not value)}
-    progress = {"configuration": configuration, "completed_step": 0, "pending_version": None,
-                "completed_sessions": 0}
-    if journal.exists():
-        progress = json.loads(journal.read_text())
+                     and not (key in ("append_mounted_runs", "distill") and not value)}
+    configuration["tokens"] = tokens
+    if data_revision is not None:
+        configuration["mounted_data_revision"] = data_revision
+    if progress is not None:
         if progress["configuration"] != configuration and not can_extend(progress, configuration):
             raise ValueError("driver arguments do not match saved chain")
-    elif resume_dataset:
-        seed = Checkpoints(args.checkpoint_repo).latest(args.checkpoint_run)
-        if (seed is None or seed["backend"] != args.backend or seed["batch_rows"] != batch_rows
-                or seed["data"]["runs"] != args.run or not valid_cursor(seed)):
-            raise ValueError("resume dataset requires a matching durable checkpoint")
-        progress.update(completed_step=seed["step"], row_offset=seed.get("row_offset", 0))
+    else:
+        progress = {"configuration": configuration, "completed_step": 0, "pending_version": None,
+                    "completed_sessions": 0}
+        if tokens != args.tokens:
+            progress["requested_tokens"] = args.tokens
+        if resume_dataset:
+            seed = checkpoint_store(args).latest(args.checkpoint_run)
+            if (seed is None or seed["backend"] != args.backend or seed["batch_rows"] != batch_rows
+                    or seed["data"]["runs"] != args.run or not valid_cursor(seed)):
+                raise ValueError("resume dataset requires a matching durable checkpoint")
+            progress.update(completed_step=seed["step"], row_offset=seed.get("row_offset", 0))
     row_offset = progress.get("row_offset", 0)
-    limit = (args.tokens // length - row_offset) // batch_rows
+    limit = (tokens // length - row_offset) // batch_rows
     if limit < 1:
         raise ValueError("token budget must fit at least one global batch")
 
@@ -171,7 +206,7 @@ def run(args):
             if intent is None and should_pause():
                 return
             if previous == 0 and intent is None and not resume_dataset:
-                saved = Checkpoints(args.checkpoint_repo).latest(args.checkpoint_run)
+                saved = checkpoint_store(args).latest(args.checkpoint_run)
                 if saved is not None:
                     raise ValueError("existing checkpoint run: reuse its workspace or choose a new --checkpoint-run")
             version, status, marker = latest_kernel(kernel)
@@ -194,11 +229,18 @@ def run(args):
                     progress["pending_submission"] = intent
                     persist()
                 initial_dataset = resume_dataset if last_completed is None else None
-                progress["pending_version"] = push_next(args, limit, previous, intent["id"], initial_dataset)
+                progress["pending_version"] = push_next(
+                    args, limit, previous, intent["id"], initial_dataset, data_revision=data_revision)
             progress.pop("pending_submission", None)
             persist()
         version = progress["pending_version"]
         ref = f"{kernel}/{version}"
+        if getattr(args, "submit_only", False):
+            status = subprocess.check_output(["kaggle", "kernels", "status", ref], text=True).strip()
+            print(status, flush=True)
+            if not any(f"KernelWorkerStatus.{state}" in status for state in ("QUEUED", "RUNNING")):
+                raise RuntimeError(f"submission was not confirmed queued or running: {status}")
+            return
         await_session(ref, args.workspace / f"version-{version}.log")
         progress["completed_step"] = archive(ref, args, previous, limit)
         progress["completed_version"] = version
@@ -211,7 +253,7 @@ def run(args):
           flush=True)
 
 
-def push_next(args, limit, previous, submission_id, resume_dataset=None):
+def push_next(args, limit, previous, submission_id, resume_dataset=None, *, data_revision=None):
     arguments = ["--checkpoint-run", args.checkpoint_run, "--max-steps", str(limit),
                  "--max-seconds", str(args.session_seconds), "--checkpoint-seconds",
                  str(args.checkpoint_seconds), "--batch-per-device", str(args.batch_per_device),
@@ -222,12 +264,19 @@ def push_next(args, limit, previous, submission_id, resume_dataset=None):
         arguments += ["--append-mounted-runs"]
     for name in args.run:
         arguments += ["--run", name]
+    if data_revision is not None:
+        arguments += ["--kaggle-data-revision", data_revision]
     options = {"submission_id": submission_id}
     if resume_dataset:
         options["resume_dataset"] = resume_dataset
     if getattr(args, "base_run", None):
-        arguments += ["--sft", "--base-run", args.base_run, "--base-step", str(args.base_step)]
-        if args.base_kernel:
+        if getattr(args, "distill", False):
+            options["distill"] = True
+            arguments += ["--base-sha256", args.base_sha256]
+        else:
+            arguments += ["--sft"]
+        arguments += ["--base-run", args.base_run, "--base-step", str(args.base_step)]
+        if args.base_kernel and (not previous or not getattr(args, "distill", False)):
             options["base_kernel"] = args.base_kernel
     if getattr(args, "peak_lr", None) is not None:
         arguments += ["--peak-lr", str(args.peak_lr)]
@@ -240,19 +289,24 @@ def main():
     parser.add_argument("backend", choices=KERNELS)
     parser.add_argument("--workspace", type=Path, required=True)
     parser.add_argument("--tokens", type=int, required=True)
+    parser.add_argument("--data-manifest", type=Path, help="Local manifest of the mirrored distillation corpus")
     parser.add_argument("--run", action="append", required=True)
     parser.add_argument("--dataset-source", action="append", required=True)
     parser.add_argument("--checkpoint-run", required=True)
     parser.add_argument("--checkpoint-repo", default="Katsugachi/parth-ckpt")
+    parser.add_argument("--checkpoint-branch", help="Existing HF branch for durable checkpoints")
     parser.add_argument("--session-seconds", type=int, default=31_200)
     parser.add_argument("--checkpoint-seconds", type=int, default=1800)
     parser.add_argument("--timeout", type=int, default=32_400)
     parser.add_argument("--batch-per-device", type=int, default=1)
     parser.add_argument("--log-every", type=int, default=20)
     parser.add_argument("--warmup-steps", type=int, default=100)
-    parser.add_argument("--base-run", help="Start a separate SFT chain from this pretraining checkpoint run")
+    parser.add_argument("--base-run", help="Start a separate weight-initialized chain from this checkpoint run")
     parser.add_argument("--base-step", type=int)
-    parser.add_argument("--base-kernel", help="Completed kernel that provides the initial SFT base checkpoint")
+    parser.add_argument("--base-kernel", help="Completed kernel that provides the initial base checkpoint")
+    parser.add_argument("--base-sha256", help="Required SHA-256 of the distillation base checkpoint")
+    parser.add_argument("--distill", action="store_true", help="Continue next-token training instead of SFT")
+    parser.add_argument("--submit-only", action="store_true", help="Confirm a pending version once, then exit")
     parser.add_argument("--peak-lr", type=float)
     parser.add_argument("--resume-dataset", help="Private parth-checkpoint dataset for the first resumed session")
     parser.add_argument("--stop-after-version", type=int, help="Pause after archiving this Kaggle kernel version")
@@ -265,7 +319,15 @@ def main():
             or args.warmup_steps < 0):
         parser.error("invalid session limits, batch size or warmup")
     if bool(args.base_run) != (args.base_step is not None) or (args.base_step is not None and args.base_step < 1):
-        parser.error("SFT needs both --base-run and positive --base-step")
+        parser.error("weight initialization needs both --base-run and positive --base-step")
+    if args.distill and (args.backend not in DISTILL_KERNELS or not args.base_run or not args.base_sha256):
+        parser.error("--distill requires TPU and --base-run, --base-step and --base-sha256")
+    if args.data_manifest and not args.distill:
+        parser.error("--data-manifest requires --distill")
+    if args.distill and not args.data_manifest and not (args.workspace / "chain.json").is_file():
+        parser.error("a new distillation chain requires --data-manifest for the mirrored corpus")
+    if args.base_sha256 and not args.distill:
+        parser.error("--base-sha256 requires --distill")
     if args.base_kernel and not args.base_run:
         parser.error("--base-kernel requires --base-run")
     if args.resume_dataset and (args.base_run or args.resume_dataset.split("/")[-1] != "parth-checkpoint"):

@@ -70,6 +70,7 @@ def main():
     parser.add_argument("--pilot", type=Path)
     parser.add_argument("--run")
     parser.add_argument("--revision")
+    parser.add_argument("--source", type=Path, help="Local packed dataset to mirror with --run")
     parser.add_argument("--parts", type=Path)
     parser.add_argument("--workspace", type=Path, required=True)
     parser.add_argument("--owner", default="katsugachi")
@@ -78,9 +79,13 @@ def main():
     if args.run:
         if not args.revision or args.pilot or args.parts:
             parser.error("--run needs a pinned --revision and cannot be combined with --pilot or --parts")
-        mirror(args.run, args.revision, args.workspace, args.owner)
+        if args.source:
+            pinned = parse_manifest(args.source / "manifest.json").get("kaggle_mirror", {})
+            if (pinned.get("run"), pinned.get("revision")) != (args.run, args.revision):
+                parser.error("--source manifest must match the requested run and revision")
+        mirror(args.run, args.revision, args.workspace, args.owner, args.source)
         return
-    if not args.pilot or args.revision:
+    if not args.pilot or args.revision or args.source:
         parser.error("provide --pilot or --run with --revision")
     mirror("pilot-1b", PILOT_REVISION, args.workspace, args.owner, args.pilot)
     if args.parts:
