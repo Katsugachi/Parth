@@ -234,12 +234,15 @@ The converter does not publish or replace an existing checkpoint run.
 
 ## Continued pretraining on teacher text
 
-Use a regular next-token loss on published Mixtral-8x7B-Instruct-v0.1 text
-from Cosmopedia (OpenStax and WikiHow prose; 55% of tokens), with
+Use a regular next-token loss on published MiniCPM4 and Qwen3-30B-A3B
+rewrites from the pinned Ultra-FineWeb-L3 English multi-style prose config
+(55% of tokens), with
 Ultra-FineWeb replay (35%) and UltraData-Math L1 web text (10%). This uses
 Parth's tokenizer throughout; it uses no teacher weights or logits and
 does not source from quiz or benchmark datasets. The builder rejects
-recognizable quiz formatting and applies the pinned benchmark n-gram filter.
+recognizable quiz formatting, applies the pinned benchmark n-gram filter,
+and drops exact duplicates and high lexical overlap between teacher prose
+and organic web replay. It does not use the L3 QA config.
 It cannot check the leaderboard's private ArithMark-4 set.
 
 [The board's distillation clarification](https://huggingface.co/spaces/AxiomicLabs/Open_SLM_Leaderboard/discussions/341)
@@ -254,12 +257,12 @@ For a 16.8M-token T4 pilot, mount the checksum-verified CUDA conversion of
 
 ```sh
 python -m scripts.build_distillation_data --tokenizer "$TOKENIZER" \
-  --output "$WORK/mount/distill-16m" --run distill-16m
+  --output "$WORK/mount/l3-distill-16m" --run l3-distill-16m
 python -m parth.train.pretrain cuda --mounted-data "$WORK/mount" \
-  --local-checkpoints "$WORK/checkpoint" --run distill-16m \
-  --checkpoint-run parth-distill-16m --base-run tpu-main-30b-native \
+  --local-checkpoints "$WORK/checkpoint" --run l3-distill-16m \
+  --checkpoint-run parth-l3-distill-16m --base-run tpu-main-30b-native \
   --base-step 1831054 --devices 1 --batch-per-device 2 --peak-lr 2e-5 \
-  --warmup-steps 200 --max-steps 4096
+  --warmup-steps 200 --max-steps 4080
 ```
 
 `--base-run` initializes only the weights; the optimizer, schedule and
@@ -268,9 +271,7 @@ The manifest records the source revisions, filter counts, teacher and actual
 token mixture. Keep the base mount unchanged; save each experiment separately.
 
 For a ~3B-token TPU run, pass `--scaled --tokens 3000000000` to the
-builder. It uses the pinned OpenStax, WikiHow, Stanford, stories, Khan Academy,
-and two web-prose splits (not `auto_math_text`), suppresses duplicate documents
-across sources, and writes only complete blocks at the 55/35/10 ratio. If a
+builder. Both budgets write only complete blocks at the 55/35/10 ratio. If a
 source runs out, use the actual token count recorded in the manifest.
 Mirror the packed output with `scripts.mirror_kaggle_data --run`,
 `--source` and the manifest's `kaggle_mirror.revision`.
