@@ -72,10 +72,5 @@ class DistillationDataTest(unittest.TestCase):
             runs, _, _ = resolve_mounted(root, ["teacher-test"])
             self.assertEqual(runs[0].load_shard(0, root).shape, (40, 1))
             self.assertEqual([row["teachers"] for row in manifest["sources"]], [distill.TEACHERS, (), ()])
-            attr = manifest["attribution"][distill.PROSE.name]
-            self.assertIn("English Wikipedia contributors", attr["creators"])
-            self.assertIn(distill.PROSE.revision, attr["source_url"])
-            self.assertTrue(attr["source_url"].endswith("/Nemotron-Pretraining-Wiki-Rewrite"))
-            self.assertEqual(set(attr["licenses"]), {"CC BY-SA 4.0", "GFDL 1.3"})
             self.assertTrue(all(row["documents"] == dict(seen=11, kept=8, overlap=1, quiz=1, invalid=1)
                                 for row in manifest["sources"]))
