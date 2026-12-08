@@ -19,7 +19,7 @@ def layout(model):
     h, f = model.width, model.intermediate
     yield "embed.weight", (model.vocab, h), False
     for i in range(model.layers):
-        for name, shape in (("qkv", (h, 3 * h)), ("out", (h, h)), ("gate_up", (h, 2 * f)),
+        for name, shape in (("qkv", (h, sum(model.qkv_widths))), ("out", (h, h)), ("gate_up", (h, 2 * f)),
                             ("down", (f, h)), ("attn_norm", (h,)), ("ffn_norm", (h,))):
             yield f"blocks.{i}.{name}.weight", shape, len(shape) == 2
     yield "final_norm.weight", (h,), False

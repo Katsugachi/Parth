@@ -17,6 +17,33 @@ from scripts import build_distillation_data as distill
 
 
 class DistillationDataTest(unittest.TestCase):
+    def test_matched_mix_includes_only_permissively_licensed_filtered_code(self):
+        vocab = {word: i for i, word in enumerate([*SPECIAL_TOKENS, "[UNK]", "prose", "web", "math", "code"])}
+        tokenizer = Tokenizer(WordLevel(vocab, unk_token="[UNK]"))
+        tokenizer.pre_tokenizer = Whitespace()
+        plan = {source: [f"{source.name}.parquet"] for source in distill.MATCHED_SOURCES}
+        benchmark = "one two three four five six seven eight nine ten eleven twelve thirteen"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "tokenizer.json"
+            tokenizer.save(str(path))
+            for (source, (file,)), word in zip(plan.items(), ("prose", "web", "math", "code"), strict=True):
+                docs = [" ".join([word] * n) for n in range(36, 40)]
+                columns = {source.column: docs}
+                if source == distill.CODE:
+                    columns = {"code": ["not allowed", benchmark, "Answer: three", *docs],
+                               "license": ["gpl-3.0", "mit", "bsd-3-clause", *(["apache-2.0"] * len(docs))]}
+                pq.write_table(pa.table(columns), root / file)
+            with (patch.object(distill, "source_plan", return_value=plan),
+                  patch.object(distill, "Decoder", return_value=SimpleNamespace(vocab=len(vocab))),
+                  patch.object(distill, "try_to_load_from_cache", side_effect=lambda repo, file, **kw: str(root / file)),
+                  patch.object(distill, "load_matcher", return_value=(build_matcher([benchmark]), []))):
+                manifest = distill.build(root / "out", path, "matched-test", 40, 1, matched=True)
+            self.assertEqual(manifest["distillation"], "matched-token-next-token")
+            self.assertEqual([row["tokens"] for row in manifest["sources"]], [14, 20, 4, 2])
+            self.assertEqual(manifest["sources"][-1]["documents"],
+                             dict(license_excluded=1, seen=6, kept=4, overlap=1, quiz=1))
+
     def test_source_cutoff_ends_the_document_and_does_not_replay_its_tail(self):
         vocab = {word: i for i, word in enumerate([EOS, "[UNK]", "first", "next", "web", "math"])}
         tokenizer = Tokenizer(WordLevel(vocab, unk_token="[UNK]"))

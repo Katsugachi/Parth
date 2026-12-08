@@ -12,18 +12,22 @@ from pathlib import Path
 KERNELS = {"cuda": "katsugachi/parth-t4-pretrain-pilot", "tpu": "katsugachi/parth-pretrain-tpu"}
 SFT_KERNELS = {"cuda": "katsugachi/parth-sft-t4", "tpu": "katsugachi/parth-sft-tpu"}
 DISTILL_KERNELS = {"tpu": "katsugachi/parth-distill-tpu"}
+MATCHED_KERNELS = {"a": "katsugachi/parth-matched-10b-a", "b": "katsugachi/parth-matched-10b-b"}
 SUBMISSION_PREFIX = "# parth-submission: "
 
 
 def push(backend, datasets, trainer_args, timeout=32400, previous_step=None, *, submission_id=None,
-         base_kernel=None, resume_dataset=None, distill=False):
+         base_kernel=None, resume_dataset=None, distill=False, matched_arm=None):
     sft = "--sft" in trainer_args
     if (sft or distill) and previous_step is None and not base_kernel:
         stage = "distillation" if distill else "SFT"
         raise ValueError(f"--base-kernel is required for the first {stage} session")
     if resume_dataset and (sft or distill or previous_step is None or base_kernel):
         raise ValueError("a resume dataset requires a pretraining resume step and no base kernel")
-    kernel = (DISTILL_KERNELS if distill else SFT_KERNELS if sft else KERNELS)[backend]
+    if matched_arm and (backend != "tpu" or sft or distill or base_kernel or resume_dataset):
+        raise ValueError("matched arms require scratch TPU chains")
+    kernel = (MATCHED_KERNELS[matched_arm] if matched_arm else
+              (DISTILL_KERNELS if distill else SFT_KERNELS if sft else KERNELS)[backend])
     root = Path(__file__).resolve().parents[1]
     bundle = io.BytesIO()
     with zipfile.ZipFile(bundle, "w", compression=zipfile.ZIP_DEFLATED) as archive:

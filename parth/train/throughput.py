@@ -18,15 +18,36 @@ class Decoder:
     heads: int = 12
     intermediate: int = 2048
     length: int = 2048
+    kv_heads: int | None = None
+
+    def __post_init__(self):
+        if (min(self.heads, self.key_value_heads, self.width) <= 0
+                or self.width % (2 * self.heads) or self.heads % self.key_value_heads):
+            raise ValueError("invalid query heads, KV heads or head dimension")
+
+    @property
+    def key_value_heads(self):
+        return self.heads if self.kv_heads is None else self.kv_heads
+
+    @property
+    def qkv_widths(self):
+        kv = self.width // self.heads * self.key_value_heads
+        return self.width, kv, kv
+
+    def configuration(self):
+        return {key: value for key, value in asdict(self).items() if value is not None}
 
     @property
     def parameters(self):
         h, f = self.width, self.intermediate
-        return self.vocab * h + self.layers * (4 * h * h + 3 * h * f + 2 * h) + h
+        return self.vocab * h + self.layers * (h * (sum(self.qkv_widths) + h) + 3 * h * f + 2 * h) + h
 
     @property
     def flops_per_token(self):
         return 6 * self.parameters + 6 * self.layers * self.width * self.length
+
+
+MATCHED_MODELS = {"a": Decoder(), "b": Decoder(width=512, layers=32, heads=8, kv_heads=4)}
 
 
 def peak_per_device(name):
@@ -47,7 +68,7 @@ def report(args, model, devices, dtype, elapsed, steps, loss):
     peak = sum(peaks) if all(peaks) else None
     result = {
         "backend": args.backend, "devices": devices, "dtype": dtype,
-        "model": asdict(model), "parameters": model.parameters,
+        "model": model.configuration(), "parameters": model.parameters,
         "steps": steps, "warmup_steps": args.warmup, "seconds": elapsed,
         "batch_per_device": args.batch_per_device, "tokens_per_step": tokens_per_step,
         "tokens_per_second": rate, "tokens_per_20h": rate * 72000, "final_loss": loss,

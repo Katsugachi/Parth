@@ -10,6 +10,7 @@ from .session import train
 def decoder_functions(model, sft=False):
     dtype = jnp.bfloat16
     h, f, d = model.width, model.intermediate, model.width // model.heads
+    qkv_widths = model.qkv_widths
     angles = jnp.arange(model.length)[:, None] / 10000 ** (jnp.arange(0, d, 2) / d)
     sin, cos = jnp.sin(angles).astype(dtype), jnp.cos(angles).astype(dtype)
 
@@ -27,10 +28,11 @@ def decoder_functions(model, sft=False):
         emb, blocks, final_norm = params
         x = emb[ids].astype(dtype)
         for qkv, out, gate_up, down, attn_norm, ffn_norm in blocks:
-            q, k, v = jnp.split(norm(x, attn_norm) @ qkv.astype(dtype), 3, axis=-1)
-            heads = (*ids.shape, model.heads, d)
-            a = jax.nn.dot_product_attention(rotary(q.reshape(heads)), rotary(k.reshape(heads)),
-                                            v.reshape(heads), is_causal=True)
+            q, k, v = jnp.split(norm(x, attn_norm) @ qkv.astype(dtype), (h, h + qkv_widths[1]), axis=-1)
+            q = q.reshape(*ids.shape, model.heads, d)
+            kv_shape = (*ids.shape, model.key_value_heads, d)
+            a = jax.nn.dot_product_attention(rotary(q), rotary(k.reshape(kv_shape)),
+                                            v.reshape(kv_shape), is_causal=True)
             x = x + a.reshape(x.shape) @ out.astype(dtype)
             gate, up = jnp.split(norm(x, ffn_norm) @ gate_up.astype(dtype), 2, axis=-1)
             x = x + (jax.nn.silu(gate) * up) @ down.astype(dtype)
@@ -56,7 +58,7 @@ def decoder_functions(model, sft=False):
             return jax.random.normal(next(keys), shape, dtype=jnp.float32) * 0.02
 
         params = (weight((model.vocab, h)), tuple(
-            (weight((h, 3 * h)), weight((h, h)), weight((h, 2 * f)), weight((f, h)),
+            (weight((h, sum(qkv_widths))), weight((h, h)), weight((h, 2 * f)), weight((f, h)),
              jnp.ones(h, jnp.float32), jnp.ones(h, jnp.float32)) for _ in range(model.layers)
         ), jnp.ones(h, jnp.float32))
         zeros = jax.tree.map(jnp.zeros_like, params)

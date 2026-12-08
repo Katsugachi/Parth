@@ -4,7 +4,6 @@ import argparse
 import math
 import os
 import socket
-from dataclasses import asdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
@@ -14,7 +13,7 @@ from .data import resolve_mounted, resolve_runs
 from .local_checkpoint import valid_cursor
 from .schedule import WSD
 from .session import Session
-from .throughput import Decoder
+from .throughput import Decoder, MATCHED_MODELS
 
 
 def appended_mounted_data(previous, current):
@@ -27,7 +26,9 @@ def appended_mounted_data(previous, current):
 
 
 def prepare(args, checkpoints):
-    model = Decoder(width=32, layers=1, heads=4, intermediate=64, length=256) if args.cpu_smoke else Decoder()
+    arm = getattr(args, "matched_arm", None)
+    model = (Decoder(width=32, layers=1, heads=4, intermediate=64, length=256) if args.cpu_smoke
+             else MATCHED_MODELS[arm] if arm else Decoder())
     meta = checkpoints.latest(args.checkpoint_run)
     if meta is not None:
         args.resume_from = None
@@ -53,7 +54,7 @@ def prepare(args, checkpoints):
         raise ValueError("token shards do not match model length and vocabulary")
     args.seed = args.seed if args.seed is not None else (meta["seed"] if meta else 17)
     identity = {
-        "backend": args.backend, "seed": args.seed, "model": asdict(model),
+        "backend": args.backend, "seed": args.seed, "model": model.configuration(),
         "batch_rows": args.devices * args.batch_per_device,
         "data": {"repo": args.dataset, "runs": args.run, "revision": revision, "tokenizer": tokenizer},
     }
@@ -77,7 +78,7 @@ def prepare(args, checkpoints):
                 store = checkpoints
                 parent = store.latest(base_run)
             if (not parent or parent["step"] != args.base_step or parent["backend"] != args.backend
-                    or parent["model"] != asdict(model) or parent["data"]["tokenizer"] != tokenizer
+                    or Decoder(**parent["model"]) != model or parent["data"]["tokenizer"] != tokenizer
                     or (base_sha256 and parent["sha256"] != base_sha256)
                     or parent.get("objective") is not None):
                 raise ValueError("expected the pinned base checkpoint with matching model, backend and tokenizer")
@@ -87,10 +88,10 @@ def prepare(args, checkpoints):
     if args.sft:
         identity["objective"] = SFT
     if meta:
-        comparison = meta
+        comparison = dict(meta, model=Decoder(**meta["model"]).configuration())
         if (getattr(args, "append_mounted_runs", False) and args.mounted_data and not args.sft
                 and appended_mounted_data(meta["data"], identity["data"])):
-            comparison = dict(meta, data=identity["data"])
+            comparison["data"] = identity["data"]
         if any(comparison[key] != value for key, value in identity.items()):
             raise ValueError("backend, model, batch size, seed or data differs from the saved run")
         if not valid_cursor(meta):
@@ -153,6 +154,7 @@ def main(argv=None):
     parser.add_argument("--base-step", type=int, help="Required step of the base checkpoint")
     parser.add_argument("--base-sha256", help="Required SHA-256 of the base checkpoint")
     parser.add_argument("--cpu-smoke", action="store_true", help="Use the tiny JAX CPU validation model only")
+    parser.add_argument("--matched-arm", choices=MATCHED_MODELS, help="Select a matched-token architecture")
     parser.add_argument("--devices", type=int, help="Required local device count (TPU: 8, CUDA: 2)")
     parser.add_argument("--batch-per-device", type=int, default=1)
     parser.add_argument("--seed", type=int)
@@ -191,6 +193,8 @@ def main(argv=None):
         parser.error("--base-sha256 requires --base-run")
     if args.cpu_smoke and (args.backend != "tpu" or not args.mounted_data):
         parser.error("--cpu-smoke requires JAX and local mounted test data")
+    if args.matched_arm and args.cpu_smoke:
+        parser.error("--matched-arm cannot be used with --cpu-smoke")
     args.deadline = start + args.max_seconds
     with TemporaryDirectory(prefix="parth-train-", dir=args.scratch) as scratch:
         args.scratch = Path(scratch)

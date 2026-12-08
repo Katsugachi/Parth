@@ -289,6 +289,27 @@ records the submitted version and exits after one status confirmation. Run
 again without it to archive to HF and chain from the pinned prior output
 rather than reloading the base.
 
+### Matched-token TPU architecture comparison
+
+Build one shared manifest with `scripts.build_distillation_data --matched
+--tokens 10000000000 --run matched-10b` and the current tokenizer. The mix is
+50% Ultra-FineWeb, 35% L3 English prose (no QA), 10% UltraData-Math L1 and 5%
+permissively licensed files from GitHub Code Clean. It uses the same quiz,
+benchmark-overlap, exact deduplication and web/prose near-duplicate filters.
+Mirror the resulting shards once for both arms.
+
+Use `scripts.chain_kaggle_pretrain tpu --matched-arm a` and `--matched-arm b`
+with identical budgets, mirror slugs, and batch and schedule arguments, plus
+the same `--data-manifest`. Both start from scratch with seed 17. Arm A is the
+138,437,376-parameter default decoder. Arm B has 142,639,616 parameters:
+32 layers, width 512, 8 query / 4 KV heads, SwiGLU width 2048 and tied embeddings.
+Use separate workspaces and set both `--checkpoint-run` and
+`--checkpoint-branch` to `parth-matched-10b-a` or `parth-matched-10b-b` as
+appropriate. Create those private HF branches before first submission. Use
+`--submit-only` to confirm the first version and exit. To finish an arm
+that exceeds one session, resume its journal without `--submit-only`;
+if Kaggle will only run one arm at a time, finish A before submitting B.
+
 ## Post-training and manual chat
 
 Use the tokenizer from the base checkpoint's pinned data run. The SFT builder

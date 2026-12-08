@@ -5,10 +5,21 @@ import unittest
 from contextlib import redirect_stdout
 from unittest.mock import patch
 
-from parth.train.throughput import Decoder, report, timed_steps
+from parth.train.throughput import Decoder, MATCHED_MODELS, report, timed_steps
 
 
 class ThroughputTest(unittest.TestCase):
+    def test_matched_decoder_shapes_and_legacy_configuration(self):
+        arm_a, arm_b = MATCHED_MODELS.values()
+        self.assertNotIn("kv_heads", arm_a.configuration())
+        self.assertEqual(arm_a.parameters, 138_437_376)
+        self.assertEqual(arm_b.qkv_widths, (512, 256, 256))
+        self.assertEqual(arm_b.parameters, 142_639_616)
+        self.assertLess(arm_b.parameters, 150_000_000)
+        self.assertEqual(Decoder(**arm_b.configuration()), arm_b)
+        with self.assertRaises(ValueError):
+            Decoder(heads=12, kv_heads=5)
+
     def test_report_counts_all_device_tokens(self):
         args = argparse.Namespace(backend="cuda", batch_per_device=1, warmup=5, output=None)
         model = Decoder()
