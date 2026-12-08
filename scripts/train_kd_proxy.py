@@ -11,16 +11,13 @@ from transformers import AutoTokenizer
 
 from parth.data.shards import read_shard
 from parth.train.kd import ALPHA, loss_for, proxy
-from scripts.cache_kd_teacher import CONTEXT, REVISION, TEACHER, VOCAB, cache_identity, open_teacher_shard
+from scripts.cache_kd_teacher import CONTEXT, REVISION, SEED, TEACHER, VOCAB
+from scripts.cache_kd_teacher import cache_identity, open_teacher_shard, shard_order
 
-SEED = 17
 
-
-def order(manifest):
-    entries = manifest["shards"]
-    for index in np.random.default_rng(SEED).permutation(len(entries)):
-        entry = entries[index]
-        yield entry, np.random.default_rng(SEED + int(index) + 1).permutation(entry["sequences"])
+def order(manifest, max_shards=None):
+    for index, entry in shard_order(manifest, max_shards):
+        yield entry, np.random.default_rng(SEED + index + 1).permutation(entry["sequences"])
 
 
 def rate(step, total):
@@ -50,7 +47,7 @@ def run(workspace, arm, batch_size, checkpoint_seconds, max_shards=None):
     out.mkdir(exist_ok=True)
     journal = out / "state.pt"
     export = out / "model"
-    plan = list(order(manifest))[:max_shards]
+    plan = list(order(manifest, max_shards))
     total = sum(math.ceil(len(rows) / batch_size) for _, rows in plan)
     torch.manual_seed(SEED)
     model = proxy(arm).cuda()

@@ -2,12 +2,14 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import torch
 from transformers import AutoModelForCausalLM
 
 from parth.train.kd import proxy, register_memory_model, topk_kl
+from scripts import cache_kd_teacher
 from scripts.bootstrap_kd import compare
 from scripts.cache_kd_teacher import CONTEXT, K, cache_shard, open_teacher_shard
 from scripts.train_kd_proxy import order
@@ -45,6 +47,23 @@ class KnowledgeDistillationTest(unittest.TestCase):
             expected = torch.arange(K + 8).float().log_softmax(-1)[selected]
             np.testing.assert_allclose(cache["logp"][0, 0], expected.numpy(), atol=0.01, rtol=0)
             self.assertFalse(path.with_suffix(".partial").exists())
+
+    def test_capped_cache_writes_first_training_shard(self):
+        manifest = {"shards": [{"file": f"shard-{index:05d}.bin", "sequences": 1} for index in range(191)]}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "manifest.json").write_text("{}")
+            with (
+                patch.object(cache_kd_teacher, "prepare", return_value=(root, manifest)),
+                patch.object(cache_kd_teacher.AutoModelForCausalLM, "from_pretrained") as teacher,
+                patch.object(cache_kd_teacher, "read_shard"),
+                patch.object(cache_kd_teacher, "cache_shard", side_effect=lambda _, __, path, *args: path.touch()),
+            ):
+                teacher.return_value.to.return_value.eval.return_value.config.vocab_size = cache_kd_teacher.VOCAB
+                cache_kd_teacher.run(root, 100_000_000, 8, False, max_shards=1)
+            (entry, _), = order(manifest, max_shards=1)
+            self.assertEqual(entry["file"], "shard-00130.bin")
+            self.assertEqual([path.name for path in (root / "teacher").glob("*.npy")], ["shard-00130.npy"])
 
     def test_memory_model_preserves_initial_predictions_and_reloads(self):
         tokens = torch.tensor([[12, 34, 56, 0, 78]])

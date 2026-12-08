@@ -18,6 +18,7 @@ CONTEXT = 512
 VOCAB = 49_152
 K = 32
 EOS = "<|endoftext|>"
+SEED = 17
 CACHE_DTYPE = np.dtype([("ids", "<u2", (K,)), ("logp", "<f2", (K,))])
 
 
@@ -48,6 +49,12 @@ def prepare(workspace, tokens):
 def cache_identity(corpus):
     return {"corpus_sha256": sha256_file(corpus / "manifest.json"),
             "teacher": TEACHER, "revision": REVISION, "k": K, "temperature": 1.0}
+
+
+def shard_order(manifest, max_shards=None):
+    shards = manifest["shards"]
+    return [(int(index), shards[index]) for index in
+            np.random.default_rng(SEED).permutation(len(shards))[:max_shards]]
 
 
 def open_teacher_shard(path, entry):
@@ -96,7 +103,8 @@ def run(workspace, tokens, batch_size, data_only, max_shards=None):
         atomic_json(identity_path, identity)
     device = "cuda"
     model = None
-    for index, entry in enumerate(manifest["shards"][:max_shards], 1):
+    plan = shard_order(manifest, max_shards)
+    for index, (_, entry) in enumerate(plan, 1):
         output = cache_dir / Path(entry["file"]).with_suffix(".npy")
         if output.exists():
             open_teacher_shard(output, entry)
@@ -109,7 +117,7 @@ def run(workspace, tokens, batch_size, data_only, max_shards=None):
                 raise ValueError("teacher vocabulary does not match corpus")
         ids = read_shard(corpus / entry["file"], entry, CONTEXT, VOCAB)
         cache_shard(model, ids, output, batch_size, device)
-        print(f"Cached teacher shard {index}/{len(manifest['shards'])}", flush=True)
+        print(f"Cached teacher shard {index}/{len(plan)}", flush=True)
 
 
 def main():
