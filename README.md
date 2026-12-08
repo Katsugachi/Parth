@@ -335,6 +335,52 @@ when read. There is no automatic CPU-to-TPU trigger. To finish/resume a TPU arm,
 repeat with `--arm a --continue-arm` (or `b`); if quota prevents concurrent
 arms, submit the second with `--arm b` after A finishes.
 
+### Continue the 21.08 checkpoint on a T4
+
+Use the CUDA training and evaluation dependencies, an authenticated Kaggle CLI,
+and a write token for the private HF checkpoint repository. Save each completed
+version's manifest under `$WORK/manifests/NN/matched-part-NN/manifest.json`, e.g.:
+
+```sh
+for i in {00..04}; do
+  kaggle kernels output "katsugachi/parth-matched-build-$i/1" \
+    -p "$WORK/manifests/$i" --file-pattern '(^|/)manifest\.json$' --page-size 200
+done
+nohup python -u -m scripts.train_t4_continue --workspace "$WORK" \
+  --base-file "$BASE/step-000001500.pt" --tokenizer "$TOKENIZER" \
+  katsugachi/parth-matched-build-{00,01,02,03,04}/1 > "$WORK/train.log" 2>&1 &
+```
+
+`BASE` is a local copy of the native checkpoint at
+`Katsugachi/parth-ckpt@7a4e752d183f8763a6d4c7f8e6f23928d713188f`; its SHA-256
+and the tokenizer are verified at launch. The worker reads the pinned parts
+in order, verifying each shard before use and keeping only one shard cached.
+It targets 5B tokens at context 2,048 with a 200-step warmup to `2e-5`, then a
+constant rate and a linear decay over the final 15%.
+
+The native checkpoint and atomic cursor are kept under
+`$WORK/parth-checkpoint`. To resume after VM interruption, rerun the launch
+with the same workspace and append only newly verified, contiguous parts to
+the existing refs. At each ~1B-token milestone, training pauses for a private
+archive to HF branch `parth-t4-continue` and the full pinned FP16 evaluation
+under `$WORK/evaluations`. The default T4 cutoff is December 12, 2026, 00:00
+UTC. For migration, `python -m parth.train.convert_checkpoint` can export the
+native checkpoint to TPU format. For TPU v5e-8, convert into a directory named
+`parth-checkpoint` with `--batch-rows 8`. In the TPU job mount that directory
+and the versioned CPU outputs, then run:
+
+```sh
+python -m parth.train.pretrain --backend tpu --run matched-10b \
+  --matched-kernel-parts --kaggle-data-revision "$MOUNTED_REVISION" \
+  --checkpoint-run parth-t4-continue --kaggle-resume-step "$CONVERTED_STEP" \
+  --mounted-data /kaggle/input --local-checkpoints /kaggle/working/parth-checkpoint
+```
+
+Use the step from the converted `latest.json` and the revision of the whole
+selected mount from `verify_manifests(..., allow_prefix=True)`. The TPU trainer
+accepts the saved prefix or a longer contiguous prefix with unchanged earlier
+manifests; the scratch A/B launcher still requires all seven parts.
+
 ## T4 knowledge-distillation proxy pilot
 
 Use the pinned [SmolLM2-1.7B](https://huggingface.co/HuggingFaceTB/SmolLM2-1.7B)

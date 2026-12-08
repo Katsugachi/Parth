@@ -9,6 +9,7 @@ class WSD:
     decay_start: int | None = None
     decay_steps: int | None = None
     unit_rows: int | None = None
+    decay_shape: str = "cosine"
 
     def __post_init__(self):
         for field in ("warmup", "decay_start", "decay_steps"):
@@ -19,6 +20,8 @@ class WSD:
             raise ValueError("invalid warmup or peak learning rate")
         if self.unit_rows is not None and (type(self.unit_rows) is not int or self.unit_rows < 1):
             raise ValueError("invalid schedule unit size")
+        if self.decay_shape not in ("cosine", "linear"):
+            raise ValueError("invalid decay shape")
         if (self.decay_start is None) != (self.decay_steps is None):
             raise ValueError("decay start and length must be set together")
         if self.decay_start is not None and (type(self.decay_start) is not int or self.decay_start < 0
@@ -32,7 +35,8 @@ class WSD:
         if start is None or endpoint <= start:
             return self._ramp(endpoint, unit)
         fraction = min(1, (endpoint - start) / (self.decay_steps * unit))
-        return self._ramp(start or unit, unit) * (1 + cos(pi * fraction)) / 2
+        decay = 1 - fraction if self.decay_shape == "linear" else (1 + cos(pi * fraction)) / 2
+        return self._ramp(start or unit, unit) * decay
 
     def _ramp(self, row, unit):
         return self.peak * (min(1, row / (self.warmup * unit)) if self.warmup else 1)

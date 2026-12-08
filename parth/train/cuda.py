@@ -72,6 +72,7 @@ class CudaDriver:
         self.device = torch.device("cuda", rank)
         self.network = CausalLM(session.model).to(self.device)
         self.sft = session.identity.get("objective") == SFT
+        self.save_rng = getattr(args, "save_rng", False)
         assert sum(p.numel() for p in self.network.parameters()) == session.model.parameters
         self.optimizer = torch.optim.AdamW(self.network.parameters(), betas=(0.9, 0.999), weight_decay=0.01,
                                            fused=True)
@@ -84,6 +85,9 @@ class CudaDriver:
             self.network.load_state_dict(state["model"])
             self.optimizer.load_state_dict(state["optimizer"])
             self.scaler.load_state_dict(state["scaler"])
+            if self.save_rng:
+                torch.set_rng_state(state["cpu_rng"])
+                torch.cuda.set_rng_state(state["cuda_rng"], device=self.device)
         self.ddp = nn.parallel.DistributedDataParallel(self.network, device_ids=[rank], broadcast_buffers=False,
                                                        gradient_as_bucket_view=True)
         self.data = torch.empty((args.devices, args.batch_per_device, session.model.length + 1),
@@ -98,8 +102,11 @@ class CudaDriver:
         return self.flags.tolist()
 
     def save(self, path):
-        torch.save({"model": self.network.state_dict(), "optimizer": self.optimizer.state_dict(),
-                    "scaler": self.scaler.state_dict()}, path)
+        state = {"model": self.network.state_dict(), "optimizer": self.optimizer.state_dict(),
+                 "scaler": self.scaler.state_dict()}
+        if self.save_rng:
+            state.update(cpu_rng=torch.get_rng_state(), cuda_rng=torch.cuda.get_rng_state(self.device))
+        torch.save(state, path)
 
     def step(self, batch, lr):
         if self.rank == 0:

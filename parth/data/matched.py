@@ -27,8 +27,8 @@ def piece(part, build, total=TOKENS, block=BLOCK):
             "source_offsets": [[start * weight // 100, end * weight // 100] for weight in WEIGHTS]}
 
 
-def verify_manifests(paths):
-    if len(paths) != PARTS:
+def verify_manifests(paths, *, allow_prefix=False):
+    if not (0 < len(paths) <= PARTS if allow_prefix else len(paths) == PARTS):
         raise ValueError(f"expected {PARTS} matched parts, found {len(paths)}")
     by_index = {}
     shared = None
@@ -54,6 +54,11 @@ def verify_manifests(paths):
             raise ValueError("matched part manifests disagree on build, tokenizer, filters or sources")
         shared = signature
         by_index[index] = (path, manifest)
-    parts = [by_index[index] for index in range(PARTS)]
-    revision = hashlib.sha256(json.dumps([m for _, m in parts], sort_keys=True).encode()).hexdigest()
-    return parts, revision
+    if set(by_index) != set(range(len(paths))):
+        raise ValueError("matched part manifests must form a contiguous prefix")
+    parts = [by_index[index] for index in range(len(paths))]
+    return parts, manifest_revision(parts)
+
+
+def manifest_revision(parts):
+    return hashlib.sha256(json.dumps([m for _, m in parts], sort_keys=True).encode()).hexdigest()

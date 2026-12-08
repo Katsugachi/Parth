@@ -5,10 +5,14 @@ import unittest
 from contextlib import redirect_stderr
 from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from parth.data.matched import LENGTH, OBJECTIVE, PARTS, RUN, TOKENIZER_SHA, TOKENS, piece
+from parth.data.matched import LENGTH, OBJECTIVE, PARTS, RUN, TOKENIZER_SHA, TOKENS, piece, verify_manifests
+from parth.data.shards import sha256_file
 from parth.train.data import resolve_matched_kernels
+from parth.train.pretrain import prepare
+from parth.train.throughput import Decoder
 from scripts import launch_kaggle_matched, push_kaggle_matched_data
 
 
@@ -49,32 +53,40 @@ class MatchedKaggleTest(unittest.TestCase):
             self.assertEqual(push_kaggle_matched_data.push(0, "a" * 40), "katsugachi/parth-matched-build-00/4")
             self.assertEqual(call.call_count, 2)
 
+    def write_parts(self, root, indexes):
+        for index in indexes:
+            path = root / str(PARTS - index) / f"matched-part-{index:02d}"
+            path.mkdir(parents=True)
+            desc = piece(index, "a" * 40)
+            tokens = desc["end"] - desc["start"]
+            (path / "tokenizer.json").touch()
+            with (path / "shard-00000.bin").open("wb") as stream:
+                stream.truncate(tokens * 2)
+            (path / "manifest.json").write_text(json.dumps({
+                "format": "parth-uint16-v1", "dtype": "<u2", "sequence_length": LENGTH,
+                "total_tokens": tokens, "distillation": OBJECTIVE, "matched_part": desc,
+                "tokenizer": {"file": "tokenizer.json", "sha256": TOKENIZER_SHA, "vocab_size": 32768},
+                "sources": [{"tokens": end - start} for start, end in desc["source_offsets"]],
+                "decontamination": {},
+                "shards": [{"file": "shard-00000.bin", "tokens": tokens, "bytes": tokens * 2,
+                            "sequences": tokens // LENGTH, "sha256": "b" * 64}],
+            }))
+
     def test_mounts_parts_in_logical_order_and_pins_manifest_contents(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for index in reversed(range(PARTS)):
-                path = root / str(PARTS - index) / f"matched-part-{index:02d}"
-                path.mkdir(parents=True)
-                desc = piece(index, "a" * 40)
-                tokens = desc["end"] - desc["start"]
-                (path / "tokenizer.json").touch()
-                with (path / "shard-00000.bin").open("wb") as stream:
-                    stream.truncate(tokens * 2)
-                (path / "manifest.json").write_text(json.dumps({
-                    "format": "parth-uint16-v1", "dtype": "<u2", "sequence_length": LENGTH,
-                    "total_tokens": tokens, "distillation": OBJECTIVE, "matched_part": desc,
-                    "tokenizer": {"file": "tokenizer.json", "sha256": TOKENIZER_SHA, "vocab_size": 32768},
-                    "sources": [{"tokens": end - start} for start, end in desc["source_offsets"]],
-                    "decontamination": {},
-                    "shards": [{"file": "shard-00000.bin", "tokens": tokens, "bytes": tokens * 2,
-                                "sequences": tokens // LENGTH, "sha256": "b" * 64}],
-                }))
+            self.write_parts(root, reversed(range(PARTS)))
             with patch("parth.train.data.sha256_file", return_value=TOKENIZER_SHA):
                 (run,), revision, _ = resolve_matched_kernels(root)
                 self.assertEqual(run.manifest["total_tokens"], TOKENS)
                 self.assertEqual([p.parent.name for p in run.paths.values()],
                                  [f"matched-part-{index:02d}" for index in range(PARTS)])
                 path = run.paths[0].with_name("manifest.json")
+                second = run.paths[1].with_name("manifest.json")
+                prefix, _ = verify_manifests([second, path], allow_prefix=True)
+                self.assertEqual([p for p, _ in prefix], [path, second])
+                with self.assertRaisesRegex(ValueError, "contiguous prefix"):
+                    verify_manifests([second], allow_prefix=True)
                 meta = json.loads(path.read_text())
                 meta["shards"][0]["sha256"] = "c" * 64
                 path.write_text(json.dumps(meta))
@@ -83,3 +95,56 @@ class MatchedKaggleTest(unittest.TestCase):
                 path.write_text(json.dumps(meta))
                 with self.assertRaisesRegex(ValueError, "invalid matched part"):
                     resolve_matched_kernels(root)
+
+    def test_converted_t4_checkpoint_resumes_on_same_or_extended_mount(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_parts(root, range(5))
+            parts, prefix = verify_manifests(list(root.rglob("manifest.json")), allow_prefix=True)
+            pins = [{"ref": f"{kernel}/1", "sha256": sha256_file(path)}
+                    for (path, _), kernel in zip(parts, push_kaggle_matched_data.BUILD_KERNELS)]
+            args = SimpleNamespace(cpu_smoke=False, checkpoint_run="parth-t4-continue", resume_from=None,
+                                   data_revision=None, mounted_data=root, run=[RUN], sft=False, seed=None,
+                                   backend="tpu", devices=8, batch_per_device=1, dataset="owner/data",
+                                   peak_lr=None, warmup_steps=None, decay_steps=None, scratch=root,
+                                   matched_kernel_parts=True, kaggle_data_revision=prefix, max_steps=None)
+            meta = dict(backend="tpu", step=10, row=84, row_offset=4, optimizer_step_offset=11,
+                        batch_rows=8, seed=17, model=Decoder().configuration(), matched_parts=pins,
+                        data={"repo": args.dataset, "runs": [RUN], "revision": {RUN: prefix},
+                              "tokenizer": TOKENIZER_SHA},
+                        schedule={"peak": 2e-5, "warmup": 200, "unit_rows": 4, "decay_shape": "linear"})
+            store = SimpleNamespace(latest=lambda _: meta, download=lambda *_: root / "state")
+            with patch("parth.train.data.sha256_file", return_value=TOKENIZER_SHA):
+                self.write_parts(root, range(5, PARTS))
+                _, full = verify_manifests(list(root.rglob("manifest.json")))
+                args.kaggle_data_revision = full
+                extended, _ = prepare(args, store)
+                self.assertEqual(extended.identity["data"]["revision"], {RUN: full})
+                self.assertEqual(extended.initial["row"], 84)
+                self.assertEqual(extended.identity["optimizer_step_offset"], 11)
+                self.assertEqual(extended.schedule.unit_rows, 4)
+                self.assertEqual(extended.identity["matched_parts"], pins)
+
+                path = parts[0][0]
+                manifest = json.loads(path.read_text())
+                manifest["shards"][0]["sha256"] = "c" * 64
+                path.write_text(json.dumps(manifest))
+                _, args.kaggle_data_revision = verify_manifests(list(root.rglob("manifest.json")))
+                with self.assertRaisesRegex(ValueError, "pinned matched prefix"):
+                    prepare(args, store)
+
+                path.write_text(json.dumps(parts[0][1]))
+                for index in range(5, PARTS):
+                    subdir = root / str(PARTS - index) / f"matched-part-{index:02d}"
+                    for file in subdir.iterdir():
+                        file.unlink()
+                    subdir.rmdir()
+                args.kaggle_data_revision = prefix
+                same, _ = prepare(args, store)
+                self.assertEqual(same.identity["data"]["revision"], {RUN: prefix})
+                prefix_rows = sum(manifest["total_tokens"] for _, manifest in parts) // LENGTH
+                self.assertEqual(args.max_steps, (prefix_rows - 1 - meta["row_offset"]) // 8)
+                args.matched_arm = "a"
+                del meta["matched_parts"]
+                with self.assertRaisesRegex(ValueError, "expected 7 matched parts"):
+                    prepare(args, store)
