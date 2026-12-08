@@ -310,6 +310,30 @@ appropriate. Create those private HF branches before first submission. Use
 that exceeds one session, resume its journal without `--submit-only`;
 if Kaggle will only run one arm at a time, finish A before submitting B.
 
+To build without keeping the local VM awake, run
+`python -m scripts.push_kaggle_matched_data` from a clean, pushed checkout.
+It submits seven private CPU kernels with a 12-hour timeout, then checks each
+submitted version once. Each kernel replays the same canonical, filtered source
+stream from its beginning to preserve exact and cross-source near-duplicate
+rejection across part boundaries. Only its assigned, nonoverlapping token
+range is written. Later parts therefore do more work, up to a full corpus pass.
+
+After all seven versions are complete, run the following from the VM with
+Kaggle and HF credentials:
+
+```sh
+python -m scripts.launch_kaggle_matched --workspace "$WORK/matched-tpu" \
+  katsugachi/parth-matched-build-{00,01,02,03,04,05,06}/1
+```
+
+Replace each `/1` with the actual completed version. This fetches only the
+manifests, validates the ranges, tokenizer and source agreement, and submits both
+TPU arms using the seven versioned CPU outputs directly. The trainer recomputes
+the pinned manifest revision before training and verifies each shard checksum
+when read. There is no automatic CPU-to-TPU trigger. To finish/resume a TPU arm,
+repeat with `--arm a --continue-arm` (or `b`); if quota prevents concurrent
+arms, submit the second with `--arm b` after A finishes.
+
 ## Post-training and manual chat
 
 Use the tokenizer from the base checkpoint's pinned data run. The SFT builder

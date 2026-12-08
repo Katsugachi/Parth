@@ -9,7 +9,9 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 
 from .chat import SFT
-from .data import resolve_mounted, resolve_runs
+from parth.data.matched import RUN
+
+from .data import resolve_matched_kernels, resolve_mounted, resolve_runs
 from .local_checkpoint import valid_cursor
 from .schedule import WSD
 from .session import Session
@@ -42,7 +44,10 @@ def prepare(args, checkpoints):
         raise ValueError("training objective differs from the saved run")
     revision = meta["data"]["revision"] if meta else args.data_revision
     if args.mounted_data:
-        runs, revision, (length, tokenizer, vocab) = resolve_mounted(args.mounted_data, args.run)
+        if getattr(args, "matched_kernel_parts", False):
+            runs, revision, (length, tokenizer, vocab) = resolve_matched_kernels(args.mounted_data)
+        else:
+            runs, revision, (length, tokenizer, vocab) = resolve_mounted(args.mounted_data, args.run)
         expected_revision = getattr(args, "kaggle_data_revision", None)
         if expected_revision is not None and revision != {args.run[0]: expected_revision}:
             raise ValueError("mounted corpus revision does not match --kaggle-data-revision")
@@ -155,6 +160,7 @@ def main(argv=None):
     parser.add_argument("--base-sha256", help="Required SHA-256 of the base checkpoint")
     parser.add_argument("--cpu-smoke", action="store_true", help="Use the tiny JAX CPU validation model only")
     parser.add_argument("--matched-arm", choices=MATCHED_MODELS, help="Select a matched-token architecture")
+    parser.add_argument("--matched-kernel-parts", action="store_true", help="Read the pinned matched CPU build outputs")
     parser.add_argument("--devices", type=int, help="Required local device count (TPU: 8, CUDA: 2)")
     parser.add_argument("--batch-per-device", type=int, default=1)
     parser.add_argument("--seed", type=int)
@@ -195,6 +201,8 @@ def main(argv=None):
         parser.error("--cpu-smoke requires JAX and local mounted test data")
     if args.matched_arm and args.cpu_smoke:
         parser.error("--matched-arm cannot be used with --cpu-smoke")
+    if args.matched_kernel_parts and (not args.matched_arm or not args.kaggle_data_revision or args.run != [RUN]):
+        parser.error("--matched-kernel-parts requires a matched arm and the pinned matched corpus")
     args.deadline = start + args.max_seconds
     with TemporaryDirectory(prefix="parth-train-", dir=args.scratch) as scratch:
         args.scratch = Path(scratch)

@@ -18,6 +18,7 @@ from tokenizers import Tokenizer
 
 from parth.data.decontam import NGRAM, contains_overlap, load_matcher, words
 from parth.data.manifest import run_prefix
+from parth.data.matched import OBJECTIVE, RUN, TOKENIZER_SHA, WEIGHTS, piece, span
 from parth.data.shards import DTYPE, ShardWriter, sha256_file
 from parth.data.sources import EOS, MAX_DOCUMENT_CHARS, SPECIAL_TOKENS, SOURCES, Source
 from parth.train.throughput import Decoder
@@ -33,7 +34,8 @@ MATH = Source("ultradata-math-web", SOURCES[2].repo, SOURCES[2].revision,
 CODE = Source("github-code-clean", "codeparrot/github-code-clean",
               "c48d40f9e70f0196f8236901ee35807f7d6c44c0", "data", "code", 5, "apache-2.0")
 CODE_LICENSES = ("apache-2.0", "bsd-2-clause", "bsd-3-clause", "isc", "mit")
-MATCHED_SOURCES = (replace(PROSE, weight=35), replace(WEB, weight=50), MATH, CODE)
+MATCHED_SOURCES = tuple(replace(source, weight=weight)
+                        for source, weight in zip((PROSE, WEB, MATH, CODE), WEIGHTS, strict=True))
 QUIZ = re.compile(
     r"(?im)^\s*(?:\#{1,6}\s*|\*{0,2})"
     r"(?:(?:question|answer)\s*(?:\d+\s*)?[:.]|[A-D][.)]\s+|(?:practice\s+)?quiz\b)"
@@ -151,7 +153,7 @@ def source_batches(tokenizer, stream, eos):
         yield np.asarray([token for item in encoded for token in (*item.ids, eos)], dtype=DTYPE)
 
 
-def pack_mix(tokenizer, streams, writer, total, block):
+def pack_mix(tokenizer, streams, writer, total, block, *, offset=0):
     eos = tokenizer.token_to_id(EOS)
     batches = {source: source_batches(tokenizer, stream, eos) for source, stream in streams.items()}
     used = Counter()
@@ -182,18 +184,30 @@ def pack_mix(tokenizer, streams, writer, total, block):
                 buffers[source] = ids[next_token:]
                 delta[source] += size
                 needed -= size
-        writer.append(np.concatenate(pieces))
-        used.update(delta)
+        if emitted >= offset:
+            writer.append(np.concatenate(pieces))
+            used.update(delta)
         emitted += block
         if emitted % 20_480_000 == 0 or emitted == total:
             print(f"{emitted:,}/{total:,} tokens ({emitted / (perf_counter() - start):,.0f} tok/s)", flush=True)
     return used, emitted
 
 
-def build(output, tokenizer_path, run, tokens, length=Decoder().length, *, scaled=False, matched=False):
+def build(output, tokenizer_path, run, tokens, length=Decoder().length, *, scaled=False, matched=False,
+          part=None, build_sha=None):
     run_prefix(run)
     block = 40 * length
     total = tokens // block * block
+    offset = 0
+    part_info = None
+    if part is not None:
+        if not matched or run != RUN or not re.fullmatch(r"[0-9a-f]{40}", build_sha or ""):
+            raise ValueError("matched CPU parts require a pinned build and matched run")
+        if sha256_file(tokenizer_path) != TOKENIZER_SHA:
+            raise ValueError("matched CPU parts require the pinned Parth tokenizer")
+        part_info = piece(part, build_sha, total, block)
+        offset, total = span(part, total, block)
+        print(f"Part {part:02d}: replaying {offset:,} tokens, then writing through {total:,}", flush=True)
     if total < block:
         raise ValueError("token budget must fit at least one complete sequence")
     tokenizer = Tokenizer.from_file(str(tokenizer_path))
@@ -216,13 +230,13 @@ def build(output, tokenizer_path, run, tokens, length=Decoder().length, *, scale
                for source, files in plan.items()}
     try:
         with ShardWriter(output, length, 16_384 if scaled or matched else 1024) as writer:
-            used, emitted = pack_mix(tokenizer, streams, writer, total, block)
+            used, emitted = pack_mix(tokenizer, streams, writer, total, block, offset=offset)
     finally:
         for stream in streams.values():
             stream.close()
     if matched and emitted != total:
         raise ValueError(f"matched corpus ran out after {emitted:,} of {total:,} tokens")
-    total = emitted
+    total = emitted - offset
     if not total:
         raise ValueError("token budget did not include all distillation sources")
     manifest = {
@@ -230,7 +244,7 @@ def build(output, tokenizer_path, run, tokens, length=Decoder().length, *, scale
         "total_tokens": total, "shards": writer.shards,
         "tokenizer": {"file": tokenizer_file.name, "sha256": sha256_file(tokenizer_file),
                       "vocab_size": Decoder().vocab, "special_tokens": special},
-        "teachers": TEACHERS, "distillation": "matched-token-next-token" if matched else "sequence-level-next-token",
+        "teachers": TEACHERS, "distillation": OBJECTIVE if matched else "sequence-level-next-token",
         "sources": [dict(asdict(source), tokens=used[source], files_opened=opened[source],
                          documents=dict(counts[source]), teachers=TEACHERS if source == sources[0] else ())
                     for source in plan],
@@ -239,8 +253,11 @@ def build(output, tokenizer_path, run, tokens, length=Decoder().length, *, scale
     }
     if matched:
         manifest["sources"][-1]["file_licenses"] = CODE_LICENSES
-    revision = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
-    manifest["kaggle_mirror"] = {"run": run, "revision": revision, "start": 0, "end": len(writer.shards)}
+    if part_info is not None:
+        manifest["matched_part"] = part_info
+    else:
+        revision = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
+        manifest["kaggle_mirror"] = {"run": run, "revision": revision, "start": 0, "end": len(writer.shards)}
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(f"Wrote {total:,} tokens: {[(source.name, count) for source, count in used.items()]}", flush=True)
     return manifest
@@ -254,8 +271,11 @@ def main():
     parser.add_argument("--tokens", type=int, default=16_777_216)
     parser.add_argument("--scaled", action="store_true", help="Use larger shards for the Kaggle mirror")
     parser.add_argument("--matched", action="store_true", help="Pack the matched web, L3 prose, math and code mix")
+    parser.add_argument("--part", type=int, help="Emit only this matched CPU part after replaying its prefix")
+    parser.add_argument("--build-sha", help="Git revision for all matched CPU parts")
     args = parser.parse_args()
-    build(args.output, args.tokenizer, args.run, args.tokens, scaled=args.scaled, matched=args.matched)
+    build(args.output, args.tokenizer, args.run, args.tokens, scaled=args.scaled, matched=args.matched,
+          part=args.part, build_sha=args.build_sha)
 
 
 if __name__ == "__main__":
