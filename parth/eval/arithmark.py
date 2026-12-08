@@ -17,7 +17,18 @@ SOURCES = {
 }
 
 
-def run_arithmark(task, checkpoint, device, limit, trust_remote_code):
+class FP16Autocast:
+    def __getattr__(self, name):
+        return getattr(torch, name)
+
+    @staticmethod
+    def autocast(*args, **kwargs):
+        if kwargs.get("dtype") == torch.bfloat16:
+            kwargs["dtype"] = torch.float16
+        return torch.autocast(*args, **kwargs)
+
+
+def run_arithmark(task, checkpoint, device, limit, trust_remote_code, dtype_name="float32", predictions=False):
     repo, revision, script, dataset = SOURCES[task]
     files = [
         hf_hub_download(repo, name, repo_type="dataset", revision=revision)
@@ -34,19 +45,23 @@ def run_arithmark(task, checkpoint, device, limit, trust_remote_code):
             torch.backends.cudnn.allow_tf32 = True
         examples = upstream.load_arithmark_3(data_path)[:limit]
         model, tokenizer, dtype = upstream.load_hf_model(
-            checkpoint, checkpoint, device, trust_remote_code, "auto", "float32"
+            checkpoint, checkpoint, device, trust_remote_code, "auto", dtype_name
         )
         return upstream.evaluate_arithmark_3(
             model, tokenizer, device, dtype, examples, upstream.BATCH_SIZE,
-            upstream.MAX_CONTEXT, save_predictions=False,
+            min(upstream.MAX_CONTEXT, getattr(model.config, "max_position_embeddings", upstream.MAX_CONTEXT)),
+            save_predictions=predictions,
         )
 
     # The upstream AM2 loader opts into remote model code unconditionally.
     # Mirror its loading options while honoring the caller's explicit opt-in.
     torch.backends.cuda.matmul.allow_tf32 = True
+    dtype = torch.bfloat16 if device == "cuda" else torch.float32
+    if device == "cuda" and dtype_name == "float16":
+        upstream.torch = FP16Autocast()
+        dtype = torch.float16
     model = AutoModelForCausalLM.from_pretrained(
-        checkpoint, dtype=torch.bfloat16 if device == "cuda" else torch.float32,
-        trust_remote_code=trust_remote_code,
+        checkpoint, dtype=dtype, trust_remote_code=trust_remote_code,
     ).to(device).eval()
     tokenizer = AutoTokenizer.from_pretrained(
         checkpoint, trust_remote_code=trust_remote_code, use_fast=False

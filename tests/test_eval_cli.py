@@ -17,3 +17,11 @@ class EvalOutputDirTest(unittest.TestCase):
         with_slash = default_output_dir("org/model", None)
         self.assertNotEqual(with_slash, default_output_dir("org-model", None))
         self.assertEqual(default_output_dir("../../model", None).parent.parent, with_slash.parent.parent)
+
+    def test_precision_runs_have_separate_paths(self):
+        for limit, scope in ((None, "full"), (8, "limit-8")):
+            with self.subTest(limit=limit):
+                fp32 = default_output_dir("org/model", limit, "float32")
+                fp16 = default_output_dir("org/model", limit, "float16")
+                self.assertEqual(fp32.name, scope)
+                self.assertEqual(fp16, fp32.with_name(f"{scope}-float16"))
