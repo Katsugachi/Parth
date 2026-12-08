@@ -13,7 +13,8 @@ python scripts/run_leaderboard_eval.py HuggingFaceTB/SmolLM2-135M --device cpu -
 
 Remove `--limit` for a full run. By default, `results.json` and `summary.md` are
 written under `results/open-slm/<checkpoint-slug-and-hash>/full/` for full runs or
-`results/open-slm/<checkpoint-slug-and-hash>/limit-N/` for limited runs. Use
+`results/open-slm/<checkpoint-slug-and-hash>/limit-N/` for limited runs. With
+`--dtype float16`, those directory names end in `-float16`. Use
 `--output-dir` to choose an exact directory. The four lm-eval tasks use FP32,
 zero shots, and normalized accuracy. The official ArithMark-3 scorer uses
 normalized accuracy and FP32 reference mode; ArithMark-2 uses its official raw

@@ -14,10 +14,12 @@ def positive_int(value):
     return number
 
 
-def default_output_dir(checkpoint: str, limit: int | None) -> Path:
+def default_output_dir(checkpoint: str, limit: int | None, dtype: str = "float32") -> Path:
     slug = re.sub(r"[^a-zA-Z0-9_.-]+", "-", checkpoint).strip(".-")[:72] or "checkpoint"
     fingerprint = hashlib.sha256(checkpoint.encode()).hexdigest()[:12]
     scope = "full" if limit is None else f"limit-{limit}"
+    if dtype != "float32":
+        scope = f"{scope}-{dtype}"
     return Path("results/open-slm") / f"{slug}-{fingerprint}" / scope
 
 
@@ -46,7 +48,8 @@ def main():
     device = args.device if args.device != "auto" else ("cuda" if torch.cuda.is_available() else "cpu")
     if device == "cuda" and not torch.cuda.is_available():
         parser.error("CUDA requested, but no CUDA GPU is visible")
-    output_dir = args.output_dir if args.output_dir is not None else default_output_dir(args.checkpoint, args.limit)
+    output_dir = (args.output_dir if args.output_dir is not None
+                  else default_output_dir(args.checkpoint, args.limit, args.dtype))
     if device == "cpu" and args.dtype == "float16":
         parser.error("FP16 evaluation requires CUDA")
     items = {} if args.item_results else None
