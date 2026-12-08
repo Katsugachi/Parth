@@ -3,19 +3,22 @@ import hashlib
 import json
 import re
 from collections import Counter
-from dataclasses import asdict
+from contextlib import contextmanager
+from dataclasses import asdict, replace
 from heapq import nsmallest
 from itertools import islice
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import perf_counter
 
 import numpy as np
 import pyarrow.parquet as pq
-from huggingface_hub import HfApi, hf_hub_download
+from huggingface_hub import HfApi, hf_hub_download, try_to_load_from_cache
 from tokenizers import Tokenizer
 
 from parth.data.decontam import NGRAM, contains_overlap, load_matcher, words
 from parth.data.manifest import run_prefix
+from parth.data.matched import OBJECTIVE, RUN, TOKENIZER_SHA, WEIGHTS, piece, span
 from parth.data.shards import DTYPE, ShardWriter, sha256_file
 from parth.data.sources import EOS, MAX_DOCUMENT_CHARS, SPECIAL_TOKENS, SOURCES, Source
 from parth.train.throughput import Decoder
@@ -28,16 +31,21 @@ WEB = Source(SOURCES[0].name, SOURCES[0].repo, SOURCES[0].revision, SOURCES[0].d
              SOURCES[0].column, 35, SOURCES[0].license)
 MATH = Source("ultradata-math-web", SOURCES[2].repo, SOURCES[2].revision,
               "data/UltraData-Math-L1/CC-MAIN-2014-15", "content", 10, "apache-2.0")
+CODE = Source("github-code-clean", "codeparrot/github-code-clean",
+              "c48d40f9e70f0196f8236901ee35807f7d6c44c0", "data", "code", 5, "apache-2.0")
+CODE_LICENSES = ("apache-2.0", "bsd-2-clause", "bsd-3-clause", "isc", "mit")
+MATCHED_SOURCES = tuple(replace(source, weight=weight)
+                        for source, weight in zip((PROSE, WEB, MATH, CODE), WEIGHTS, strict=True))
 QUIZ = re.compile(
     r"(?im)^\s*(?:\#{1,6}\s*|\*{0,2})"
     r"(?:(?:question|answer)\s*(?:\d+\s*)?[:.]|[A-D][.)]\s+|(?:practice\s+)?quiz\b)"
 )
 
 
-def source_plan():
+def source_plan(sources=(PROSE, WEB, MATH)):
     api = HfApi()
     plan = {}
-    for source in (PROSE, WEB, MATH):
+    for source in sources:
         files = sorted(entry.path for entry in api.list_repo_tree(
             source.repo, path_in_repo=source.directory, revision=source.revision, repo_type="dataset",
         ) if entry.path.endswith(".parquet"))
@@ -48,9 +56,10 @@ def source_plan():
 
 
 class ReplayOverlap:
-    def __init__(self):
-        self.index = {PROSE: {}, WEB: {}}
-        self.lengths = {PROSE: [], WEB: []}
+    def __init__(self, prose=PROSE, web=WEB):
+        self.index = {prose: {}, web: {}}
+        self.lengths = {prose: bytearray(), web: bytearray()}
+        self.other = {prose: web, web: prose}
 
     def duplicate(self, source, text):
         if source not in self.index:
@@ -61,7 +70,7 @@ class ReplayOverlap:
             for i in range(len(tokens) - 6)
         }
         signature = nsmallest(16, shingles)
-        other = WEB if source == PROSE else PROSE
+        other = self.other[source]
         matches = Counter()
         for key in signature:
             docs = self.index[other].get(key)
@@ -84,31 +93,58 @@ class ReplayOverlap:
         return False
 
 
-def documents(source, files, matcher, counts, opened, seen, overlap):
+@contextmanager
+def parquet_source(source, file, scratch):
+    options = dict(repo_type="dataset", revision=source.revision)
+    if scratch is None:
+        yield pq.ParquetFile(hf_hub_download(source.repo, file, **options, token=False))
+    else:
+        cached = try_to_load_from_cache(source.repo, file, **options)
+        if isinstance(cached, str):
+            yield pq.ParquetFile(cached)
+        else:
+            with TemporaryDirectory(dir=scratch) as cache:
+                yield pq.ParquetFile(hf_hub_download(source.repo, file, **options, cache_dir=cache, token=False))
+
+
+def source_texts(source, files, opened, counts, scratch):
     for file in files:
-        path = hf_hub_download(source.repo, file, repo_type="dataset", revision=source.revision, token=False)
         opened.append(file)
-        for batch in pq.ParquetFile(path).iter_batches(batch_size=128, columns=[source.column]):
-            for text in batch.column(0).to_pylist():
-                counts["seen"] += 1
-                if (not text or len(text) > MAX_DOCUMENT_CHARS or not text.strip()
-                        or any(token in text for token in SPECIAL_TOKENS)):
-                    counts["invalid"] += 1
-                elif QUIZ.search(text):
-                    counts["quiz"] += 1
-                elif contains_overlap(matcher, text):
-                    counts["overlap"] += 1
+        with parquet_source(source, file, scratch) as reader:
+            columns = [source.column, "license"] if source == CODE else [source.column]
+            for batch in reader.iter_batches(batch_size=128, columns=columns):
+                texts = batch.column(source.column).to_pylist()
+                if source != CODE:
+                    yield from texts
                 else:
-                    digest = hashlib.sha256(" ".join(text.split()).encode()).digest()
-                    if digest in seen:
-                        counts["duplicates"] += 1
-                        continue
-                    if overlap.duplicate(source, text):
-                        counts["replay_near_duplicates"] += 1
-                        continue
-                    seen.add(digest)
-                    counts["kept"] += 1
-                    yield text
+                    for text, license in zip(texts, batch.column("license").to_pylist(), strict=True):
+                        if license not in CODE_LICENSES:
+                            counts["license_excluded"] += 1
+                        else:
+                            yield text
+
+
+def documents(source, files, matcher, counts, opened, seen, overlap, scratch=None):
+    for text in source_texts(source, files, opened, counts, scratch):
+        counts["seen"] += 1
+        if (not text or len(text) > MAX_DOCUMENT_CHARS or not text.strip()
+                or any(token in text for token in SPECIAL_TOKENS)):
+            counts["invalid"] += 1
+        elif QUIZ.search(text):
+            counts["quiz"] += 1
+        elif contains_overlap(matcher, text):
+            counts["overlap"] += 1
+        else:
+            digest = hashlib.sha256(" ".join(text.split()).encode()).digest()
+            if digest in seen:
+                counts["duplicates"] += 1
+                continue
+            if overlap.duplicate(source, text):
+                counts["replay_near_duplicates"] += 1
+                continue
+            seen.add(digest)
+            counts["kept"] += 1
+            yield text
 
 
 def source_batches(tokenizer, stream, eos):
@@ -117,18 +153,19 @@ def source_batches(tokenizer, stream, eos):
         yield np.asarray([token for item in encoded for token in (*item.ids, eos)], dtype=DTYPE)
 
 
-def pack_mix(tokenizer, streams, writer, total, block):
+def pack_mix(tokenizer, streams, writer, total, block, *, offset=0):
     eos = tokenizer.token_to_id(EOS)
     batches = {source: source_batches(tokenizer, stream, eos) for source, stream in streams.items()}
     used = Counter()
     buffers = {}
-    groups = (PROSE, WEB, MATH)
+    if sum(source.weight for source in batches) != 100 or any(block * s.weight % 100 for s in batches):
+        raise ValueError("source weights must partition a complete block")
     start = perf_counter()
     emitted = 0
     while emitted < total:
         pieces = []
         delta = Counter()
-        for source in groups:
+        for source in batches:
             needed = block * source.weight // 100
             while needed:
                 ids = buffers.get(source)
@@ -147,18 +184,30 @@ def pack_mix(tokenizer, streams, writer, total, block):
                 buffers[source] = ids[next_token:]
                 delta[source] += size
                 needed -= size
-        writer.append(np.concatenate(pieces))
-        used.update(delta)
+        if emitted >= offset:
+            writer.append(np.concatenate(pieces))
+            used.update(delta)
         emitted += block
         if emitted % 20_480_000 == 0 or emitted == total:
             print(f"{emitted:,}/{total:,} tokens ({emitted / (perf_counter() - start):,.0f} tok/s)", flush=True)
     return used, emitted
 
 
-def build(output, tokenizer_path, run, tokens, length=Decoder().length, *, scaled=False):
+def build(output, tokenizer_path, run, tokens, length=Decoder().length, *, scaled=False, matched=False,
+          part=None, build_sha=None):
     run_prefix(run)
     block = 40 * length
     total = tokens // block * block
+    offset = 0
+    part_info = None
+    if part is not None:
+        if not matched or run != RUN or not re.fullmatch(r"[0-9a-f]{40}", build_sha or ""):
+            raise ValueError("matched CPU parts require a pinned build and matched run")
+        if sha256_file(tokenizer_path) != TOKENIZER_SHA:
+            raise ValueError("matched CPU parts require the pinned Parth tokenizer")
+        part_info = piece(part, build_sha, total, block)
+        offset, total = span(part, total, block)
+        print(f"Part {part:02d}: replaying {offset:,} tokens, then writing through {total:,}", flush=True)
     if total < block:
         raise ValueError("token budget must fit at least one complete sequence")
     tokenizer = Tokenizer.from_file(str(tokenizer_path))
@@ -170,15 +219,24 @@ def build(output, tokenizer_path, run, tokens, length=Decoder().length, *, scale
     tokenizer_file.write_bytes(tokenizer_path.read_bytes())
     print("Building benchmark overlap index", flush=True)
     matcher, inventory = load_matcher()
-    plan = source_plan()
+    sources = MATCHED_SOURCES if matched else (PROSE, WEB, MATH)
+    plan = source_plan(sources)
     counts = {source: Counter() for source in plan}
     opened = {source: [] for source in plan}
     seen = set()
-    overlap = ReplayOverlap()
-    streams = {source: documents(source, files, matcher, counts[source], opened[source], seen, overlap)
+    overlap = ReplayOverlap(*sources[:2])
+    scratch = output if matched else None
+    streams = {source: documents(source, files, matcher, counts[source], opened[source], seen, overlap, scratch)
                for source, files in plan.items()}
-    with ShardWriter(output, length, 16_384 if scaled else 1024) as writer:
-        used, total = pack_mix(tokenizer, streams, writer, total, block)
+    try:
+        with ShardWriter(output, length, 16_384 if scaled or matched else 1024) as writer:
+            used, emitted = pack_mix(tokenizer, streams, writer, total, block, offset=offset)
+    finally:
+        for stream in streams.values():
+            stream.close()
+    if matched and emitted != total:
+        raise ValueError(f"matched corpus ran out after {emitted:,} of {total:,} tokens")
+    total = emitted - offset
     if not total:
         raise ValueError("token budget did not include all distillation sources")
     manifest = {
@@ -186,15 +244,20 @@ def build(output, tokenizer_path, run, tokens, length=Decoder().length, *, scale
         "total_tokens": total, "shards": writer.shards,
         "tokenizer": {"file": tokenizer_file.name, "sha256": sha256_file(tokenizer_file),
                       "vocab_size": Decoder().vocab, "special_tokens": special},
-        "teachers": TEACHERS, "distillation": "sequence-level-next-token",
+        "teachers": TEACHERS, "distillation": OBJECTIVE if matched else "sequence-level-next-token",
         "sources": [dict(asdict(source), tokens=used[source], files_opened=opened[source],
-                         documents=dict(counts[source]), teachers=TEACHERS if source == PROSE else ())
+                         documents=dict(counts[source]), teachers=TEACHERS if source == sources[0] else ())
                     for source in plan],
         "decontamination": {"words_per_ngram": NGRAM, "benchmarks": inventory, "quiz_markers_excluded": True,
                             "replay_near_duplicates": "sampled-7-word-shingles-60pct"},
     }
-    revision = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
-    manifest["kaggle_mirror"] = {"run": run, "revision": revision, "start": 0, "end": len(writer.shards)}
+    if matched:
+        manifest["sources"][-1]["file_licenses"] = CODE_LICENSES
+    if part_info is not None:
+        manifest["matched_part"] = part_info
+    else:
+        revision = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
+        manifest["kaggle_mirror"] = {"run": run, "revision": revision, "start": 0, "end": len(writer.shards)}
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(f"Wrote {total:,} tokens: {[(source.name, count) for source, count in used.items()]}", flush=True)
     return manifest
@@ -207,8 +270,12 @@ def main():
     parser.add_argument("--run", required=True)
     parser.add_argument("--tokens", type=int, default=16_777_216)
     parser.add_argument("--scaled", action="store_true", help="Use larger shards for the Kaggle mirror")
+    parser.add_argument("--matched", action="store_true", help="Pack the matched web, L3 prose, math and code mix")
+    parser.add_argument("--part", type=int, help="Emit only this matched CPU part after replaying its prefix")
+    parser.add_argument("--build-sha", help="Git revision for all matched CPU parts")
     args = parser.parse_args()
-    build(args.output, args.tokenizer, args.run, args.tokens, scaled=args.scaled)
+    build(args.output, args.tokenizer, args.run, args.tokens, scaled=args.scaled, matched=args.matched,
+          part=args.part, build_sha=args.build_sha)
 
 
 if __name__ == "__main__":

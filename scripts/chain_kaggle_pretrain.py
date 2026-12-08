@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
 import argparse
 import json
+import re
 import subprocess
 import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from scripts.push_kaggle_pretrain import DISTILL_KERNELS, KERNELS, SFT_KERNELS, SUBMISSION_PREFIX, push
+from scripts.push_kaggle_matched_data import BUILD_KERNELS
+from scripts.push_kaggle_pretrain import DISTILL_KERNELS, KERNELS, MATCHED_KERNELS, SFT_KERNELS, SUBMISSION_PREFIX, push
 
 from parth.data.manifest import parse_manifest
+from parth.data.matched import OBJECTIVE, RUN, TOKENS, verify_manifests
 from parth.data.shards import sha256_file
 from parth.train.checkpoint import Checkpoints
 from parth.train.local_checkpoint import POINTER, read_checkpoint, valid_cursor
-from parth.train.throughput import Decoder
+from parth.train.throughput import Decoder, MATCHED_MODELS
 
 
 def latest_kernel(kernel):
@@ -31,7 +34,8 @@ def latest_kernel(kernel):
         except HTTPError as error:
             if error.response.status_code == 404:
                 return 0, None, None
-            if error.response.status_code == 403 and kernel in (*SFT_KERNELS.values(), *DISTILL_KERNELS.values()):
+            if (error.response.status_code == 403
+                    and kernel in (*SFT_KERNELS.values(), *DISTILL_KERNELS.values(), *MATCHED_KERNELS.values())):
                 existing = subprocess.check_output(
                     ["kaggle", "kernels", "list", "--mine", "--search", request.kernel_slug, "--format", "json"],
                     text=True,
@@ -115,6 +119,11 @@ def completed_session_count(progress):
 
 
 def distillation_budget(args, progress, length):
+    matched_arm = getattr(args, "matched_arm", None)
+    objective = OBJECTIVE if matched_arm else "sequence-level-next-token"
+    if parts_dir := getattr(args, "part_manifests", None):
+        _, revision = verify_manifests(list(parts_dir.rglob("manifest.json")))
+        return min(args.tokens, TOKENS), revision
     manifest_path = getattr(args, "data_manifest", None)
     if manifest_path is None:
         if progress is not None:
@@ -123,10 +132,10 @@ def distillation_budget(args, progress, length):
             if args.tokens not in (saved, progress.get("requested_tokens", saved)):
                 raise ValueError("driver arguments do not match saved chain")
             return saved, config.get("mounted_data_revision")
-        raise ValueError("a new distillation chain requires --data-manifest for the mirrored corpus")
+        raise ValueError("a new corpus-pinned chain requires --data-manifest for the mirrored corpus")
     manifest = parse_manifest(manifest_path)
     mirror = manifest.get("kaggle_mirror", {})
-    if (manifest.get("distillation") != "sequence-level-next-token"
+    if (manifest.get("distillation") != objective
             or manifest.get("objective") is not None
             or manifest["sequence_length"] != length
             or args.run != [mirror.get("run")] or not mirror.get("revision")):
@@ -136,6 +145,7 @@ def distillation_budget(args, progress, length):
 
 def run(args):
     distill = getattr(args, "distill", False)
+    matched_arm = getattr(args, "matched_arm", None)
     from_base = bool(getattr(args, "base_run", None))
     if from_base and not getattr(args, "base_kernel", None):
         stage = "distillation" if distill else "SFT"
@@ -143,14 +153,16 @@ def run(args):
     args.workspace.mkdir(parents=True, exist_ok=True)
     journal = args.workspace / "chain.json"
     progress = json.loads(journal.read_text()) if journal.exists() else None
-    kernel = (DISTILL_KERNELS if distill else SFT_KERNELS if from_base else KERNELS)[args.backend]
+    kernel = (MATCHED_KERNELS[matched_arm] if matched_arm else
+              (DISTILL_KERNELS if distill else SFT_KERNELS if from_base else KERNELS)[args.backend])
     batch_rows = args.batch_per_device * (2 if args.backend == "cuda" else 8)
-    length = Decoder().length
-    tokens, data_revision = distillation_budget(args, progress, length) if distill else (args.tokens, None)
+    length = (MATCHED_MODELS[matched_arm] if matched_arm else Decoder()).length
+    tokens, data_revision = (distillation_budget(args, progress, length)
+                             if distill or matched_arm else (args.tokens, None))
     resume_dataset = getattr(args, "resume_dataset", None)
-    controls = {"workspace", "stop_after_version", "max_sessions", "submit_only", "data_manifest"}
+    controls = {"workspace", "stop_after_version", "max_sessions", "submit_only", "data_manifest", "part_manifests"}
     optional = {"base_run", "base_step", "base_kernel", "base_sha256", "peak_lr", "resume_dataset",
-                "checkpoint_branch"}
+                "checkpoint_branch", "matched_arm", "data_kernel"}
     configuration = {key: value for key, value in vars(args).items()
                      if key not in controls and not (key in optional and value is None)
                      and not (key in ("append_mounted_runs", "distill") and not value)}
@@ -267,6 +279,12 @@ def push_next(args, limit, previous, submission_id, resume_dataset=None, *, data
     if data_revision is not None:
         arguments += ["--kaggle-data-revision", data_revision]
     options = {"submission_id": submission_id}
+    if matched_arm := getattr(args, "matched_arm", None):
+        arguments += ["--matched-arm", matched_arm, "--seed", "17"]
+        options["matched_arm"] = matched_arm
+        if data_kernels := getattr(args, "data_kernel", None):
+            arguments += ["--matched-kernel-parts"]
+            options["data_kernels"] = data_kernels
     if resume_dataset:
         options["resume_dataset"] = resume_dataset
     if getattr(args, "base_run", None):
@@ -289,9 +307,11 @@ def main():
     parser.add_argument("backend", choices=KERNELS)
     parser.add_argument("--workspace", type=Path, required=True)
     parser.add_argument("--tokens", type=int, required=True)
-    parser.add_argument("--data-manifest", type=Path, help="Local manifest of the mirrored distillation corpus")
+    parser.add_argument("--data-manifest", type=Path, help="Local manifest of the pinned mirrored corpus")
     parser.add_argument("--run", action="append", required=True)
-    parser.add_argument("--dataset-source", action="append", required=True)
+    parser.add_argument("--dataset-source", action="append")
+    parser.add_argument("--data-kernel", action="append", help="Versioned matched CPU kernel output")
+    parser.add_argument("--part-manifests", type=Path, help="Directory holding the verified matched part manifests")
     parser.add_argument("--checkpoint-run", required=True)
     parser.add_argument("--checkpoint-repo", default="Katsugachi/parth-ckpt")
     parser.add_argument("--checkpoint-branch", help="Existing HF branch for durable checkpoints")
@@ -306,6 +326,7 @@ def main():
     parser.add_argument("--base-kernel", help="Completed kernel that provides the initial base checkpoint")
     parser.add_argument("--base-sha256", help="Required SHA-256 of the distillation base checkpoint")
     parser.add_argument("--distill", action="store_true", help="Continue next-token training instead of SFT")
+    parser.add_argument("--matched-arm", choices=MATCHED_MODELS, help="Run a from-scratch matched architecture")
     parser.add_argument("--submit-only", action="store_true", help="Confirm a pending version once, then exit")
     parser.add_argument("--peak-lr", type=float)
     parser.add_argument("--resume-dataset", help="Private parth-checkpoint dataset for the first resumed session")
@@ -322,10 +343,27 @@ def main():
         parser.error("weight initialization needs both --base-run and positive --base-step")
     if args.distill and (args.backend not in DISTILL_KERNELS or not args.base_run or not args.base_sha256):
         parser.error("--distill requires TPU and --base-run, --base-step and --base-sha256")
-    if args.data_manifest and not args.distill:
-        parser.error("--data-manifest requires --distill")
-    if args.distill and not args.data_manifest and not (args.workspace / "chain.json").is_file():
-        parser.error("a new distillation chain requires --data-manifest for the mirrored corpus")
+    if args.matched_arm and (args.backend != "tpu" or args.base_run or args.resume_dataset
+                             or args.append_mounted_runs or args.distill
+                             or args.checkpoint_branch != MATCHED_KERNELS[args.matched_arm].split("/")[1]
+                             or args.checkpoint_run != args.checkpoint_branch):
+        parser.error("matched arms require scratch TPU training and their own arm-named HF branch and run")
+    if bool(args.dataset_source) == bool(args.data_kernel):
+        parser.error("use either dataset sources or matched CPU kernel outputs")
+    if args.data_kernel:
+        if (not args.matched_arm or args.run != [RUN] or args.data_manifest
+                or len(args.data_kernel) != len(BUILD_KERNELS)
+                or not all(re.fullmatch(kernel + r"/[1-9][0-9]*", ref)
+                           for kernel, ref in zip(BUILD_KERNELS, args.data_kernel, strict=True))):
+            parser.error("specify the seven versioned matched CPU kernels in part order")
+        args.dataset_source = []
+    if args.part_manifests and not args.data_kernel:
+        parser.error("--part-manifests requires --data-kernel")
+    if args.data_manifest and not (args.distill or args.matched_arm):
+        parser.error("--data-manifest requires --distill or --matched-arm")
+    if ((args.distill or args.matched_arm) and not (args.data_manifest or args.part_manifests)
+            and not (args.workspace / "chain.json").is_file()):
+        parser.error("a new corpus-pinned chain requires --data-manifest for the mirrored corpus")
     if args.base_sha256 and not args.distill:
         parser.error("--base-sha256 requires --distill")
     if args.base_kernel and not args.base_run:

@@ -5,7 +5,8 @@ from itertools import accumulate
 import numpy as np
 
 from parth.data.manifest import parse_manifest
-from parth.data.shards import read_shard
+from parth.data.matched import RUN, verify_manifests
+from parth.data.shards import read_shard, sha256_file
 
 from .chat import SFT
 
@@ -72,6 +73,29 @@ def resolve_mounted(root, names):
             pieces[mirror["run"]].append(path)
     runs = [MountedRun(name, pieces[name]) for name in names]
     return runs, {name: run.revision for name, run in zip(names, runs)}, run_signature(runs)
+
+
+class MatchedKernelRun(MountedRun):
+    def __init__(self, root):
+        paths = [path for path in root.rglob("manifest.json") if path.parent.name.startswith("matched-part-")]
+        parts, self.revision = verify_manifests(paths)
+        self.manifest = dict(parts[0][1], total_tokens=sum(m["total_tokens"] for _, m in parts), shards=[])
+        self.paths = {}
+        for path, manifest in parts:
+            meta = manifest["tokenizer"]
+            if sha256_file(path.parent / meta["file"]) != meta["sha256"]:
+                raise ValueError(f"matched tokenizer checksum differs: {path}")
+            for entry in manifest["shards"]:
+                file = path.parent / entry["file"]
+                if file.stat().st_size != entry["bytes"]:
+                    raise ValueError(f"matched shard size differs: {file}")
+                self.paths[len(self.paths)] = file
+                self.manifest["shards"].append(entry)
+
+
+def resolve_matched_kernels(root):
+    run = MatchedKernelRun(root)
+    return [run], {RUN: run.revision}, run_signature([run])
 
 
 class Batches:

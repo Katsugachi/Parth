@@ -403,6 +403,45 @@ class PretrainingTest(unittest.TestCase):
             self.assertEqual([call.args[0] for call in archive.call_args_list],
                              ["katsugachi/parth-distill-tpu/1", "katsugachi/parth-distill-tpu/2"])
 
+    def test_matched_tpu_arms_share_the_pinned_corpus_and_use_distinct_journals(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = root / "manifest.json"
+            manifest.write_text(json.dumps({
+                "format": "parth-uint16-v1", "dtype": "<u2", "sequence_length": 2048, "total_tokens": 81_920,
+                "shards": [{"tokens": 81_920, "file": "shard-00000.bin"}], "tokenizer": {"file": "tokenizer.json"},
+                "distillation": "matched-token-next-token", "kaggle_mirror": {"run": "shared", "revision": "packed"},
+            }))
+            with (patch("scripts.chain_kaggle_pretrain.push", return_value=1) as push,
+                  patch("scripts.chain_kaggle_pretrain.Checkpoints") as checkpoints,
+                  patch("scripts.chain_kaggle_pretrain.latest_kernel", return_value=(0, None, None)) as latest,
+                  patch("scripts.chain_kaggle_pretrain.subprocess.check_output",
+                        return_value="KernelWorkerStatus.QUEUED") as status):
+                checkpoints.return_value.latest.return_value = None
+                for arm in ("a", "b"):
+                    name = f"parth-matched-10b-{arm}"
+                    args = SimpleNamespace(
+                        workspace=root / arm, backend="tpu", tokens=114_688, run=["shared"], data_manifest=manifest,
+                        dataset_source=["owner/data"], checkpoint_run=name, checkpoint_repo="owner/checkpoints",
+                        checkpoint_branch=name, session_seconds=320, checkpoint_seconds=180, timeout=1200,
+                        batch_per_device=1, log_every=20, warmup_steps=100, matched_arm=arm, submit_only=True,
+                    )
+                    run_chain(args)
+                    saved = json.loads((args.workspace / "chain.json").read_text())
+                    self.assertEqual(saved["configuration"]["tokens"], 81_920)
+                    self.assertEqual(saved["configuration"]["mounted_data_revision"], "packed")
+                    self.assertEqual(saved["pending_version"], 1)
+                    self.assertEqual(checkpoints.call_args.kwargs["branch"], name)
+                    latest.assert_called_with(f"katsugachi/{name}")
+                    status.assert_called_with(["kaggle", "kernels", "status", f"katsugachi/{name}/1"], text=True)
+                    self.assertEqual(push.call_args.kwargs["matched_arm"], arm)
+                    self.assertIsNone(push.call_args.args[-1])
+                    trainer = push.call_args.args[2]
+                    self.assertEqual(trainer[trainer.index("--matched-arm") + 1], arm)
+                    self.assertEqual(trainer[trainer.index("--seed") + 1], "17")
+                    self.assertEqual(trainer[trainer.index("--max-steps") + 1], "5")
+                    self.assertNotIn("--base-run", trainer)
+
     def test_chain_refuses_fresh_workspace_for_existing_checkpoint_run(self):
         with tempfile.TemporaryDirectory() as directory:
             args = SimpleNamespace(workspace=Path(directory), backend="cuda", tokens=12_288,

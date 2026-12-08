@@ -13,11 +13,13 @@ class CausalLM(nn.Module):
         super().__init__()
         h, f = model.width, model.intermediate
         self.heads = model.heads
+        self.qkv_widths = model.qkv_widths
+        self.kv_groups = self.heads // model.key_value_heads
         self.embed = nn.Embedding(model.vocab, h)
         self.blocks = nn.ModuleList(nn.ModuleDict({
             "attn_norm": nn.RMSNorm(h, eps=1e-5),
             "ffn_norm": nn.RMSNorm(h, eps=1e-5),
-            "qkv": nn.Linear(h, 3 * h, bias=False),
+            "qkv": nn.Linear(h, sum(self.qkv_widths), bias=False),
             "out": nn.Linear(h, h, bias=False),
             "gate_up": nn.Linear(h, 2 * f, bias=False),
             "down": nn.Linear(f, h, bias=False),
@@ -42,10 +44,14 @@ class CausalLM(nn.Module):
 
         x = self.embed(data).half()
         for block in self.blocks:
-            shape = (*data.shape, self.heads, x.shape[-1] // self.heads)
-            q, k, v = (t.reshape(shape).transpose(1, 2)
-                       for t in block["qkv"](norm(block["attn_norm"], x)).chunk(3, dim=-1))
-            a = F.scaled_dot_product_attention(self.rotary(q), self.rotary(k), v, is_causal=True)
+            d = x.shape[-1] // self.heads
+            q, k, v = (t.reshape(*data.shape, -1, d).transpose(1, 2)
+                       for t in block["qkv"](norm(block["attn_norm"], x)).split(self.qkv_widths, dim=-1))
+            q, k = self.rotary(q), self.rotary(k)
+            if self.kv_groups > 1:
+                k = k.repeat_interleave(self.kv_groups, dim=1)
+                v = v.repeat_interleave(self.kv_groups, dim=1)
+            a = F.scaled_dot_product_attention(q, k, v, is_causal=True)
             x = x + block["out"](a.transpose(1, 2).reshape(x.shape))
             gate, up = block["gate_up"](norm(block["ffn_norm"], x)).chunk(2, dim=-1)
             x = x + block["down"](F.silu(gate) * up)

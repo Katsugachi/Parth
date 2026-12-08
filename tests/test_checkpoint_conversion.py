@@ -16,6 +16,32 @@ from parth.train.throughput import Decoder
 
 @unittest.skipUnless(find_spec("torch") and find_spec("jax"), "requires PyTorch and JAX")
 class CheckpointConversionTest(unittest.TestCase):
+    def test_grouped_attention_runs_on_both_backends_and_exports_kv_width(self):
+        import jax
+        import jax.numpy as jnp
+        import torch
+
+        from parth.train.cuda import CausalLM
+        from parth.train.tpu import decoder_functions
+        from scripts.export_hf import llama_state
+
+        model = Decoder(vocab=16, width=16, layers=1, heads=4, kv_heads=2, intermediate=24, length=8)
+        init, update, forward = decoder_functions(model)
+        state = init(jax.random.key(17))
+        self.assertEqual(sum(p.size for p in jax.tree.leaves(state[0])), model.parameters)
+        self.assertEqual(forward(state[0], jnp.zeros((1, 8), dtype=jnp.int32)).shape, (1, 8, 16))
+        replicated = jax.tree.map(lambda x: x[None], state)
+        _, loss = jax.pmap(update, axis_name="replica", in_axes=(0, 0, None))(
+            replicated, jnp.zeros((1, 1, 9), dtype=jnp.int32), jnp.float32(3e-4))
+        self.assertTrue(np.isfinite(loss).all())
+        network = CausalLM(model)
+        with torch.inference_mode(), torch.autocast("cpu", dtype=torch.float16):
+            self.assertEqual(network(torch.zeros((1, 8), dtype=torch.long)).shape, (1, 8, 16))
+        self.assertEqual(sum(p.numel() for p in network.parameters()), model.parameters)
+        exported = llama_state(network.state_dict(), model)
+        for projection, width in zip(("q", "k", "v"), model.qkv_widths, strict=True):
+            self.assertEqual(exported[f"model.layers.0.self_attn.{projection}_proj.weight"].shape, (width, 16))
+
     def test_native_optimizers_can_read_converted_checkpoints(self):
         import jax
         import torch
