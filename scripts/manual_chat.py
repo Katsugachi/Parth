@@ -104,12 +104,47 @@ def consensus_reply(first, sample, count):
     return replies.get(" ".join(first.casefold().split()), next(iter(replies.values())))
 
 
+def kd_samples(checkpoint, max_new, temperature, top_k, seed):
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    from parth.train.kd import register_memory_model
+
+    register_memory_model()
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    dtype = torch.float16 if device == "cuda" else torch.float32
+    model = AutoModelForCausalLM.from_pretrained(checkpoint, dtype=dtype).to(device).eval()
+    tokenizer = AutoTokenizer.from_pretrained(checkpoint)
+    rng = torch.Generator(device).manual_seed(seed)
+
+    @torch.inference_mode()
+    def sample(prompt, temp):
+        prefix = tokenizer(f"User: {prompt}\nAssistant:", return_tensors="pt").input_ids.to(device)
+        ids = prefix
+        for _ in range(min(max_new, model.config.max_position_embeddings - prefix.shape[1])):
+            logits = model(ids, use_cache=False, logits_to_keep=1).logits[0, 0].float()
+            if temp:
+                values, choices = logits.topk(min(top_k, logits.numel()))
+                token = choices[torch.multinomial((values / temp).softmax(-1), 1, generator=rng)]
+            else:
+                token = logits.argmax().view(1)
+            if token.item() == tokenizer.eos_token_id:
+                break
+            ids = torch.cat((ids, token.view(1, 1)), dim=1)
+        return tokenizer.decode(ids[0, prefix.shape[1]:], skip_special_tokens=True).strip()
+
+    for prompt in PROMPTS:
+        print(json.dumps({"prompt": prompt, "greedy": sample(prompt, 0),
+                          "sampled": sample(prompt, temperature)}, ensure_ascii=False), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run a manual Parth fluency check.")
-    parser.add_argument("--tokenizer", type=Path, required=True)
+    parser.add_argument("--tokenizer", type=Path)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--checkpoint", type=Path, help="Local parth-checkpoint directory")
     source.add_argument("--run", help="Checkpoint run in the private HF repo")
+    source.add_argument("--kd-checkpoint", type=Path, help="Run fixed prompts on a KD proxy HF export")
     parser.add_argument("--checkpoint-repo", default="Katsugachi/parth-ckpt")
     parser.add_argument("--prompts", action="store_true", help="Run the fixed prompts in greedy and sampled modes")
     parser.add_argument("--system", default="You are Parth, a helpful chat assistant.")
@@ -124,6 +159,13 @@ def main():
         parser.error("temperature must be finite and nonnegative; token limits must be positive")
     if args.chat_samples < 1 or (args.chat_samples > 1 and args.temperature == 0):
         parser.error("chat sample count must be positive; voting requires sampling")
+    if args.kd_checkpoint:
+        if not args.prompts or args.chat_samples != 1:
+            parser.error("--kd-checkpoint requires --prompts and does not support voting")
+        kd_samples(args.kd_checkpoint, args.max_new, args.temperature, args.top_k, args.seed)
+        return
+    if args.tokenizer is None:
+        parser.error("--tokenizer is required unless using --kd-checkpoint")
 
     if args.checkpoint:
         meta, path = read_checkpoint(args.checkpoint)

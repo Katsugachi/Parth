@@ -334,6 +334,43 @@ when read. There is no automatic CPU-to-TPU trigger. To finish/resume a TPU arm,
 repeat with `--arm a --continue-arm` (or `b`); if quota prevents concurrent
 arms, submit the second with `--arm b` after A finishes.
 
+## T4 knowledge-distillation proxy pilot
+
+Use the pinned [SmolLM2-1.7B](https://huggingface.co/HuggingFaceTB/SmolLM2-1.7B)
+FP16 teacher and its 49,152-token tokenizer. The corpus is the matched 50%
+Ultra-FineWeb, 35% L3 English multi-style prose (no QA), 10% UltraData-Math L1
+and 5% permissively licensed code mix with the same overlap, quiz and dedup
+filters. The pilot packs 99,983,360 tokens in 512-token rows (511 prediction
+targets per row).
+
+All arms use the same shuffled rows, seed 17, batch size 8, one pass, and
+the same warmup and cosine AdamW schedule (peak LR 3e-4). The from-scratch
+7-layer, width-384 proxy uses 6 query / 3 KV heads, SwiGLU and tied
+embeddings. A is plain next-token CE; B is 50% CE plus 50% teacher KL at
+temperature 1. The teacher stores absolute log-probabilities on its top
+32 tokens; KL treats the remaining probability as one tail bucket in each
+distribution. C adds causal hashed bigram/trigram residual embeddings
+to B; all arms start with identical backbone weights. A and B have
+30,234,240 parameters each; C has 33,453,696, including both lookup tables
+and their projection.
+
+Run from the repo root on a CUDA machine with the eval and corpus dependencies
+installed; allow at least 18 GiB of free disk for the cache, checkpoints and
+downloaded teacher. Use `PYTHON` to select the environment if needed:
+
+```sh
+WORK="$HOME/.cache/parth-kd-pilot"
+mkdir -p "$WORK"
+nohup bash scripts/run_kd_pilot.sh "$WORK" >>"$WORK/pipeline.log" 2>&1 </dev/null &
+```
+
+Repeat the same command after a restart. Finished cache shards are reused
+and interrupted shards are redone; each arm resumes from its last atomic
+training checkpoint (every 15 minutes and at completion). Each arm gets
+the full pinned zero-shot evaluation, ranked per-item hits, and fixed-prompt
+greedy and sampling transcripts. The raw pretrained proxies have not been
+chat-tuned. The final paired bootstrap is in `bootstrap.log`.
+
 ## Post-training and manual chat
 
 Use the tokenizer from the base checkpoint's pinned data run. The SFT builder

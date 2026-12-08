@@ -21,27 +21,43 @@ LABELS = {
 }
 
 
-def evaluate(checkpoint, device, limit, batch_size, trust_remote_code):
+def item_hits(rows, key, score, expected, metric):
+    hits = {key(row): int(score(row)) for row in rows}
+    if len(hits) != expected or abs(100 * sum(hits.values()) / expected - metric) > 1e-9:
+        raise ValueError("captured items do not reproduce the benchmark score")
+    return hits
+
+
+def evaluate(checkpoint, device, limit, batch_size, trust_remote_code, dtype="float32", items=None):
     results = simple_evaluate(
         model="hf",
-        model_args={"pretrained": checkpoint, "dtype": "float32", "trust_remote_code": trust_remote_code},
+        model_args={"pretrained": checkpoint, "dtype": dtype, "trust_remote_code": trust_remote_code},
         tasks=list(LM_TASKS), num_fewshot=0, device=device, batch_size=batch_size,
-        limit=limit, log_samples=False,
+        limit=limit, log_samples=items is not None,
     )
     metrics = {name: results["results"][name]["acc_norm,none"] * 100 for name in LM_TASKS}
     sample_counts = {name: results["n-samples"][name]["effective"] for name in LM_TASKS}
+    if items is not None:
+        for name in LM_TASKS:
+            items[name] = item_hits(results["samples"][name], lambda row: row["doc_hash"],
+                                    lambda row: row["acc_norm"], sample_counts[name], metrics[name])
     del results
     gc.collect()
     for task, metric in (("arithmark3", "acc_norm"), ("arithmark2", "acc")):
         if device == "cuda":
             torch.cuda.empty_cache()
-        result = run_arithmark(task, checkpoint, device, limit, trust_remote_code)
+        result = run_arithmark(task, checkpoint, device, limit, trust_remote_code, dtype,
+                               predictions=items is not None and task == "arithmark3")
         metrics[task] = result[metric]
         sample_counts[task] = result["total"]
+        if items is not None and task == "arithmark3":
+            items[task] = item_hits(result["predictions"], lambda row: str(row["id"]),
+                                    lambda row: row["normalized_prediction"] == row["label"],
+                                    sample_counts[task], metrics[task])
 
     return {
         "checkpoint": checkpoint, "device": device, "limit": limit, "batch_size": batch_size,
-        "num_fewshot": 0, "lm_eval_version": version("lm_eval"),
+        "num_fewshot": 0, "lm_eval_version": version("lm_eval"), "ranked_dtype": dtype,
         "space_revision": SPACE_REVISION,
         "arithmark_revisions": {task: info[1] for task, info in SOURCES.items()},
         "metrics": metrics, "samples": sample_counts, **leaderboard_scores(metrics),

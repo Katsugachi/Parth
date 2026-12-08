@@ -124,11 +124,11 @@ def source_texts(source, files, opened, counts, scratch):
                             yield text
 
 
-def documents(source, files, matcher, counts, opened, seen, overlap, scratch=None):
+def documents(source, files, matcher, counts, opened, seen, overlap, scratch=None, special_tokens=SPECIAL_TOKENS):
     for text in source_texts(source, files, opened, counts, scratch):
         counts["seen"] += 1
         if (not text or len(text) > MAX_DOCUMENT_CHARS or not text.strip()
-                or any(token in text for token in SPECIAL_TOKENS)):
+                or any(token in text for token in special_tokens)):
             counts["invalid"] += 1
         elif QUIZ.search(text):
             counts["quiz"] += 1
@@ -153,8 +153,8 @@ def source_batches(tokenizer, stream, eos):
         yield np.asarray([token for item in encoded for token in (*item.ids, eos)], dtype=DTYPE)
 
 
-def pack_mix(tokenizer, streams, writer, total, block, *, offset=0):
-    eos = tokenizer.token_to_id(EOS)
+def pack_mix(tokenizer, streams, writer, total, block, *, offset=0, eos_token=EOS):
+    eos = tokenizer.token_to_id(eos_token)
     batches = {source: source_batches(tokenizer, stream, eos) for source, stream in streams.items()}
     used = Counter()
     buffers = {}
@@ -194,13 +194,17 @@ def pack_mix(tokenizer, streams, writer, total, block, *, offset=0):
 
 
 def build(output, tokenizer_path, run, tokens, length=Decoder().length, *, scaled=False, matched=False,
-          part=None, build_sha=None):
+          part=None, build_sha=None, eos_token=EOS, vocab_size=None, shard_sequences=None):
     run_prefix(run)
+    if vocab_size is None:
+        vocab_size = Decoder().vocab
     block = 40 * length
     total = tokens // block * block
     offset = 0
     part_info = None
     if part is not None:
+        if (eos_token, vocab_size) != (EOS, Decoder().vocab):
+            raise ValueError("matched CPU parts require the Parth tokenizer")
         if not matched or run != RUN or not re.fullmatch(r"[0-9a-f]{40}", build_sha or ""):
             raise ValueError("matched CPU parts require a pinned build and matched run")
         if sha256_file(tokenizer_path) != TOKENIZER_SHA:
@@ -211,9 +215,12 @@ def build(output, tokenizer_path, run, tokens, length=Decoder().length, *, scale
     if total < block:
         raise ValueError("token budget must fit at least one complete sequence")
     tokenizer = Tokenizer.from_file(str(tokenizer_path))
-    special = {token: tokenizer.token_to_id(token) for token in SPECIAL_TOKENS}
-    if tokenizer.get_vocab_size() != Decoder().vocab or None in special.values():
-        raise ValueError("expected the Parth tokenizer")
+    special_names = (SPECIAL_TOKENS if eos_token == EOS else
+                     tuple(sorted({eos_token, *(item.content for item in
+                                  tokenizer.get_added_tokens_decoder().values() if item.special)})))
+    special = {token: tokenizer.token_to_id(token) for token in special_names}
+    if not 0 < vocab_size <= 65536 or tokenizer.get_vocab_size() != vocab_size or None in special.values():
+        raise ValueError("tokenizer vocabulary or special tokens do not match")
     output.mkdir(parents=True)
     tokenizer_file = output / "tokenizer.json"
     tokenizer_file.write_bytes(tokenizer_path.read_bytes())
@@ -226,11 +233,13 @@ def build(output, tokenizer_path, run, tokens, length=Decoder().length, *, scale
     seen = set()
     overlap = ReplayOverlap(*sources[:2])
     scratch = output if matched else None
-    streams = {source: documents(source, files, matcher, counts[source], opened[source], seen, overlap, scratch)
+    excluded = tuple(dict.fromkeys((*SPECIAL_TOKENS, *special_names)))
+    streams = {source: documents(source, files, matcher, counts[source], opened[source], seen, overlap, scratch,
+                                 excluded)
                for source, files in plan.items()}
     try:
-        with ShardWriter(output, length, 16_384 if scaled or matched else 1024) as writer:
-            used, emitted = pack_mix(tokenizer, streams, writer, total, block, offset=offset)
+        with ShardWriter(output, length, shard_sequences or (16_384 if scaled or matched else 1024)) as writer:
+            used, emitted = pack_mix(tokenizer, streams, writer, total, block, offset=offset, eos_token=eos_token)
     finally:
         for stream in streams.values():
             stream.close()
@@ -243,7 +252,7 @@ def build(output, tokenizer_path, run, tokens, length=Decoder().length, *, scale
         "format": "parth-uint16-v1", "dtype": "<u2", "sequence_length": length, "requested_tokens": tokens,
         "total_tokens": total, "shards": writer.shards,
         "tokenizer": {"file": tokenizer_file.name, "sha256": sha256_file(tokenizer_file),
-                      "vocab_size": Decoder().vocab, "special_tokens": special},
+                      "vocab_size": vocab_size, "special_tokens": special},
         "teachers": TEACHERS, "distillation": OBJECTIVE if matched else "sequence-level-next-token",
         "sources": [dict(asdict(source), tokens=used[source], files_opened=opened[source],
                          documents=dict(counts[source]), teachers=TEACHERS if source == sources[0] else ())
