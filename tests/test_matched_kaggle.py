@@ -7,7 +7,7 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
-from parth.data.matched import LENGTH, OBJECTIVE, PARTS, RUN, TOKENIZER_SHA, TOKENS, piece
+from parth.data.matched import LENGTH, OBJECTIVE, PARTS, RUN, TOKENIZER_SHA, TOKENS, piece, verify_manifests
 from parth.train.data import resolve_matched_kernels
 from scripts import launch_kaggle_matched, push_kaggle_matched_data
 
@@ -75,6 +75,11 @@ class MatchedKaggleTest(unittest.TestCase):
                 self.assertEqual([p.parent.name for p in run.paths.values()],
                                  [f"matched-part-{index:02d}" for index in range(PARTS)])
                 path = run.paths[0].with_name("manifest.json")
+                second = run.paths[1].with_name("manifest.json")
+                prefix, _ = verify_manifests([second, path], allow_prefix=True)
+                self.assertEqual([p for p, _ in prefix], [path, second])
+                with self.assertRaisesRegex(ValueError, "contiguous prefix"):
+                    verify_manifests([second], allow_prefix=True)
                 meta = json.loads(path.read_text())
                 meta["shards"][0]["sha256"] = "c" * 64
                 path.write_text(json.dumps(meta))
