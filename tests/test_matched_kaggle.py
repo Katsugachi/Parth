@@ -1,15 +1,35 @@
 import json
+import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
 from parth.data.matched import LENGTH, OBJECTIVE, PARTS, RUN, TOKENIZER_SHA, TOKENS, piece
 from parth.train.data import resolve_matched_kernels
-from scripts import push_kaggle_matched_data
+from scripts import launch_kaggle_matched, push_kaggle_matched_data
 
 
 class MatchedKaggleTest(unittest.TestCase):
+    def test_continue_arm_without_its_journal_stops_before_kaggle(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "b").mkdir()
+            (root / "b" / "chain.json").write_text("{}")
+            argv = ["launch", "--workspace", directory, "--arm", "a", "--continue-arm",
+                    *(f"{kernel}/1" for kernel in push_kaggle_matched_data.BUILD_KERNELS)]
+            stderr = StringIO()
+            with (patch.object(sys, "argv", argv), redirect_stderr(stderr),
+                  patch.object(launch_kaggle_matched.subprocess, "run") as run):
+                with self.assertRaises(SystemExit) as error:
+                    launch_kaggle_matched.main()
+            self.assertEqual(error.exception.code, 2)
+            self.assertIn(f"--continue-arm requires the existing arm journal: {root / 'a' / 'chain.json'}",
+                          stderr.getvalue())
+            run.assert_not_called()
+
     def test_cpu_submission_has_no_accelerator_and_checks_status_once(self):
         def command(args, **kwargs):
             if args[2] == "push":

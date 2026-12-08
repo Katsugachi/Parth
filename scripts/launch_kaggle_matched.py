@@ -18,8 +18,12 @@ def main():
     if not all(re.fullmatch(kernel + r"/[1-9][0-9]*", ref)
                for kernel, ref in zip(BUILD_KERNELS, args.ref, strict=True)):
         parser.error("give the seven versioned CPU kernel references in part order")
-    if args.continue_arm and len(args.arm or []) != 1:
-        parser.error("--continue-arm requires exactly one --arm")
+    if args.continue_arm:
+        if len(args.arm or []) != 1:
+            parser.error("--continue-arm requires exactly one --arm")
+        journal = args.workspace / args.arm[0] / "chain.json"
+        if not journal.is_file():
+            parser.error(f"--continue-arm requires the existing arm journal: {journal}")
     manifests = args.workspace / "parts"
     for index, ref in enumerate(args.ref):
         directory = manifests / f"{index:02d}-v{ref.rsplit('/', 1)[1]}"
