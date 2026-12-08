@@ -5,7 +5,7 @@ from itertools import accumulate
 import numpy as np
 
 from parth.data.manifest import parse_manifest
-from parth.data.matched import RUN, verify_manifests
+from parth.data.matched import RUN, manifest_revision, verify_manifests
 from parth.data.shards import read_shard, sha256_file
 
 from .chat import SFT
@@ -76,9 +76,16 @@ def resolve_mounted(root, names):
 
 
 class MatchedKernelRun(MountedRun):
-    def __init__(self, root):
+    def __init__(self, root, *, allow_prefix=False):
         paths = [path for path in root.rglob("manifest.json") if path.parent.name.startswith("matched-part-")]
-        parts, self.revision = verify_manifests(paths)
+        parts, self.revision = verify_manifests(paths, allow_prefix=allow_prefix)
+        self.part_count = len(parts)
+        self.prefix_rows = {}
+        if allow_prefix:
+            rows = 0
+            for i, (_, manifest) in enumerate(parts, 1):
+                rows += manifest["total_tokens"] // manifest["sequence_length"]
+                self.prefix_rows[manifest_revision(parts[:i])] = rows
         self.manifest = dict(parts[0][1], total_tokens=sum(m["total_tokens"] for _, m in parts), shards=[])
         self.paths = {}
         for path, manifest in parts:
@@ -93,8 +100,8 @@ class MatchedKernelRun(MountedRun):
                 self.manifest["shards"].append(entry)
 
 
-def resolve_matched_kernels(root):
-    run = MatchedKernelRun(root)
+def resolve_matched_kernels(root, *, allow_prefix=False):
+    run = MatchedKernelRun(root, allow_prefix=allow_prefix)
     return [run], {RUN: run.revision}, run_signature([run])
 
 

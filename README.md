@@ -365,8 +365,21 @@ the existing refs. At each ~1B-token milestone, training pauses for a private
 archive to HF branch `parth-t4-continue` and the full pinned FP16 evaluation
 under `$WORK/evaluations`. The default T4 cutoff is December 12, 2026, 00:00
 UTC. For migration, `python -m parth.train.convert_checkpoint` can export the
-native checkpoint to TPU format. A TPU resume must separately match the
-mounted corpus revision and use a compatible global batch size.
+native checkpoint to TPU format. For TPU v5e-8, convert into a directory named
+`parth-checkpoint` with `--batch-rows 8`. In the TPU job mount that directory
+and the versioned CPU outputs, then run:
+
+```sh
+python -m parth.train.pretrain --backend tpu --run matched-10b \
+  --matched-kernel-parts --kaggle-data-revision "$MOUNTED_REVISION" \
+  --checkpoint-run parth-t4-continue --kaggle-resume-step "$CONVERTED_STEP" \
+  --mounted-data /kaggle/input --local-checkpoints /kaggle/working/parth-checkpoint
+```
+
+Use the step from the converted `latest.json` and the revision of the whole
+selected mount from `verify_manifests(..., allow_prefix=True)`. The TPU trainer
+accepts the saved prefix or a longer contiguous prefix with unchanged earlier
+manifests; the scratch A/B launcher still requires all seven parts.
 
 ## T4 knowledge-distillation proxy pilot
 

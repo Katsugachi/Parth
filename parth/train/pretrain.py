@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 
 from .chat import SFT
-from parth.data.matched import RUN
+from parth.data.matched import PARTS, RUN
 
 from .data import resolve_matched_kernels, resolve_mounted, resolve_runs
 from .local_checkpoint import valid_cursor
@@ -43,9 +43,14 @@ def prepare(args, checkpoints):
     if meta and meta.get("objective") != (SFT if args.sft else None):
         raise ValueError("training objective differs from the saved run")
     revision = meta["data"]["revision"] if meta else args.data_revision
+    matched = getattr(args, "matched_kernel_parts", False)
+    matched_resume = matched and args.backend == "tpu" and bool(meta and meta.get("matched_parts"))
     if args.mounted_data:
-        if getattr(args, "matched_kernel_parts", False):
-            runs, revision, (length, tokenizer, vocab) = resolve_matched_kernels(args.mounted_data)
+        if matched:
+            if not (arm or matched_resume):
+                raise ValueError("mounted matched TPU continuation requires a converted matched checkpoint")
+            runs, revision, (length, tokenizer, vocab) = resolve_matched_kernels(
+                args.mounted_data, allow_prefix=matched_resume)
         else:
             runs, revision, (length, tokenizer, vocab) = resolve_mounted(args.mounted_data, args.run)
         expected_revision = getattr(args, "kaggle_data_revision", None)
@@ -94,6 +99,13 @@ def prepare(args, checkpoints):
         identity["objective"] = SFT
     if meta:
         comparison = dict(meta, model=Decoder(**meta["model"]).configuration())
+        if matched_resume:
+            saved_revision = meta["data"]["revision"][RUN]
+            prefix_rows = runs[0].prefix_rows.get(saved_revision)
+            if prefix_rows is None or meta["row"] >= prefix_rows:
+                raise ValueError("checkpoint data or cursor differs from the pinned matched prefix")
+            comparison["data"] = dict(meta["data"], revision=revision)
+            identity["matched_parts"] = meta["matched_parts"]
         if (getattr(args, "append_mounted_runs", False) and args.mounted_data and not args.sft
                 and appended_mounted_data(meta["data"], identity["data"])):
             comparison["data"] = identity["data"]
@@ -104,6 +116,9 @@ def prepare(args, checkpoints):
         identity.update((key, meta[key]) for key in ("row_offset", "optimizer_step_offset") if key in meta)
         schedule = WSD(**meta["schedule"])
         batch_rows = identity["batch_rows"]
+        if matched_resume and runs[0].part_count < PARTS:
+            last_step = (runs[0].prefix_rows[revision[RUN]] - 1 - meta.get("row_offset", 0)) // batch_rows
+            args.max_steps = min(args.max_steps, last_step) if args.max_steps is not None else last_step
         if ((args.peak_lr is not None and args.peak_lr != schedule.peak)
                 or (args.warmup_steps is not None
                     and args.warmup_steps * batch_rows != schedule.warmup * (schedule.unit_rows or batch_rows))):
@@ -201,8 +216,10 @@ def main(argv=None):
         parser.error("--cpu-smoke requires JAX and local mounted test data")
     if args.matched_arm and args.cpu_smoke:
         parser.error("--matched-arm cannot be used with --cpu-smoke")
-    if args.matched_kernel_parts and (not args.matched_arm or not args.kaggle_data_revision or args.run != [RUN]):
-        parser.error("--matched-kernel-parts requires a matched arm and the pinned matched corpus")
+    if args.matched_kernel_parts and (not args.kaggle_data_revision or args.run != [RUN] or
+                                      not (args.matched_arm or
+                                           (args.backend == "tpu" and args.kaggle_resume_step is not None))):
+        parser.error("--matched-kernel-parts requires a pinned matched corpus and a matched arm or TPU resume")
     args.deadline = start + args.max_seconds
     with TemporaryDirectory(prefix="parth-train-", dir=args.scratch) as scratch:
         args.scratch = Path(scratch)

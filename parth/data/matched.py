@@ -57,5 +57,8 @@ def verify_manifests(paths, *, allow_prefix=False):
     if set(by_index) != set(range(len(paths))):
         raise ValueError("matched part manifests must form a contiguous prefix")
     parts = [by_index[index] for index in range(len(paths))]
-    revision = hashlib.sha256(json.dumps([m for _, m in parts], sort_keys=True).encode()).hexdigest()
-    return parts, revision
+    return parts, manifest_revision(parts)
+
+
+def manifest_revision(parts):
+    return hashlib.sha256(json.dumps([m for _, m in parts], sort_keys=True).encode()).hexdigest()
