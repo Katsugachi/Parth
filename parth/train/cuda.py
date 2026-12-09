@@ -38,12 +38,15 @@ class CausalLM(nn.Module):
         sin, cos = self.sin[:x.shape[-2]], self.cos[:x.shape[-2]]
         return torch.cat((a * cos - b * sin, b * cos + a * sin), dim=-1)
 
+    def stack(self):
+        return self.blocks
+
     def forward(self, data, last_only=False):
         def norm(layer, x):
             return layer(x.float()).half()
 
         x = self.embed(data).half()
-        for block in self.blocks:
+        for block in self.stack():
             d = x.shape[-1] // self.heads
             q, k, v = (t.reshape(*data.shape, -1, d).transpose(1, 2)
                        for t in block["qkv"](norm(block["attn_norm"], x)).split(self.qkv_widths, dim=-1))
