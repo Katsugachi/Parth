@@ -101,10 +101,10 @@ def run(args):
               "peak_memory_gib": torch.cuda.max_memory_allocated() / 2**30, "history": history}
     (args.output / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     if args.leaderboard:
-        leaderboard(args, network, effective)
+        leaderboard(args, network, model, effective)
 
 
-def leaderboard(args, network, effective):
+def leaderboard(args, network, model, effective):
     unrolled = Decoder(**dict(Decoder().configuration(), layers=effective))
     directory = args.output / "parth-checkpoint"
     with TemporaryDirectory(dir=args.output) as staging:
