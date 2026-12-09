@@ -32,6 +32,8 @@ def load_rows(data, shard, rows):
     manifest = parse_manifest(data / "manifest.json")
     entry = manifest["shards"][shard]
     tokens = read_shard(data / entry["file"], entry, LENGTH, manifest["tokenizer"]["vocab_size"])
+    if len(tokens) < rows:
+        raise ValueError(f"shard {shard} holds {len(tokens)} rows; {rows} requested")
     return np.ascontiguousarray(tokens[:rows].astype("int64"))
 
 
