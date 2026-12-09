@@ -106,7 +106,7 @@ def run(args):
 
 
 def leaderboard(args, network, model, effective):
-    unrolled = Decoder(**dict(Decoder().configuration(), layers=effective))
+    unrolled = Decoder(**dict(model.configuration(), layers=effective))
     directory = args.output / "parth-checkpoint"
     with TemporaryDirectory(dir=args.output) as staging:
         state = Path(staging) / "current.pt"
