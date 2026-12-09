@@ -7,6 +7,7 @@ blocks [start, end) `passes` times, so it keeps the parameter count and spends m
 import argparse
 import json
 import math
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -117,8 +118,8 @@ def leaderboard(args, network, model, effective):
     if sha256_file(args.tokenizer) != TOKENIZER_SHA:
         raise ValueError("wrong tokenizer for the matched corpus")
     export = args.output / "hf"
-    if not export.exists():
-        export_checkpoint(directory, args.tokenizer, export)
+    shutil.rmtree(export, ignore_errors=True)
+    export_checkpoint(directory, args.tokenizer, export)
     del network
     torch.cuda.empty_cache()
     subprocess.run([sys.executable, "-u", "-m", "scripts.run_leaderboard_eval", str(export), "--device", "cuda",
