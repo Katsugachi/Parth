@@ -6,9 +6,26 @@ from io import StringIO
 from unittest.mock import patch
 
 from scripts import manual_chat, train_numerical_transfer as pilot
+from scripts import train_choice_curriculum as curriculum
 
 
 class NumericalTransferTest(unittest.TestCase):
+    def test_choice_curriculum_keeps_shared_contexts_on_one_side_of_holdout(self):
+        contexts = ["Shared story.", "Different setting.", "A third passage."]
+        source = [(context, f"{context} Question {i}", ["yes", "no"], 0)
+                  for context in contexts for i in range(2)]
+        candidates = [*source, source[0], ("OTHER", "blocked prompt", ["yes", "no"], 0)]
+        with (patch.object(curriculum, "contains_overlap", side_effect=lambda _, text: "blocked" in text),
+              patch.object(curriculum, "encode", side_effect=lambda _, prompt, *args: prompt)):
+            rows = list(curriculum.accepted(None, object(), candidates, set()))
+        self.assertEqual(len(rows), len(source))
+        for i, context in enumerate(contexts):
+            held_out = curriculum.holdout(curriculum.group_key(context))
+            self.assertEqual([item[0] for item in rows[2 * i:2 * i + 2]], [held_out] * 2)
+        with patch.object(curriculum, "DEV", 2):
+            self.assertEqual(curriculum.split_fresh([(False, "a"), (True, "x"), (False, "b"), (True, "y")], 1),
+                             (["a"], ["b"], ["x", "y"]))
+
     def test_splits_are_disjoint_filtered_and_use_answer_token_lengths(self):
         prompts = []
 
