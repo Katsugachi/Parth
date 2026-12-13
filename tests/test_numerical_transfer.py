@@ -6,6 +6,7 @@ import unittest
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from tokenizers import Tokenizer
@@ -18,6 +19,14 @@ from scripts import train_choice_curriculum as curriculum
 
 
 class NumericalTransferTest(unittest.TestCase):
+    def test_race_uses_article_as_the_holdout_group_and_decodes_answer_letters(self):
+        rows = [{"article": "Shared article.", "question": "What happened?", "options": ["a", "b", "c", "d"],
+                 "answer": "D"}]
+        parquet = SimpleNamespace(iter_batches=lambda: [SimpleNamespace(to_pylist=lambda: rows)])
+        self.assertEqual(list(curriculum.race_examples(parquet)),
+                         [("Shared article.", "Shared article.\nQuestion: What happened?\nAnswer:",
+                           ["a", "b", "c", "d"], 3)])
+
     def test_helpful_pairs_use_native_assistant_targets_and_exclude_chat_probes(self):
         specials = ["<|bos|>", "<|eos|>", "<|pad|>", "<|system|>", "<|user|>", "<|assistant|>", "[UNK]"]
         tokens = [*specials, "hello", "answer", "other"]

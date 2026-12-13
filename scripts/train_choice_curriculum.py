@@ -31,6 +31,7 @@ DEV = 128
 SEED = 43
 QASC = "1da6b05db6d6eb37ec563e74d7d091946b4e4b84"
 HELPFUL = "09be8c5bbc57cb3887f3a9732ad6aa7ec602a1fa"
+RACE = "2fec9fd81f1dc971569a9b729c43f2f0e6436637"
 TURN = re.compile(r"\n\n(Human|Assistant):")
 
 
@@ -165,7 +166,7 @@ def take_split(rows, count):
             target.append(item)
         if len(train) == count and len(dev) == DEV:
             return train, dev
-    raise ValueError(f"insufficient filtered follow-up data: {len(train)} train and {len(dev)} dev")
+    raise ValueError(f"insufficient filtered data: {len(train)} train and {len(dev)} dev")
 
 
 def prepare_followup(args):
@@ -193,6 +194,37 @@ def prepare_followup(args):
                    sources=dict(replay=hashlib.sha256(args.replay.read_bytes()).hexdigest(),
                                 qasc=QASC, helpful_base=HELPFUL))
     encoded = json.dumps(payload, separators=(",", ":")).encode()
+    args.output.write_bytes(encoded)
+    print(f"{args.output}: {len(train)} examples sha256={hashlib.sha256(encoded).hexdigest()}", flush=True)
+
+
+def race_examples(parquet):
+    for batch in parquet.iter_batches():
+        for row in batch.to_pylist():
+            article = row["article"].strip()
+            prompt = f"{article}\nQuestion: {row['question'].strip()}\nAnswer:"
+            yield article, prompt, row["options"], "ABCD".index(row["answer"])
+
+
+def prepare_reading(args):
+    replay_raw = args.replay.read_bytes()
+    base = json.loads(replay_raw)
+    rng = random.Random(SEED + 2)
+    matcher, inventory = load_matcher(include_short_contexts=True)
+    if base["excluded"] != inventory:
+        raise ValueError("reading replay used a different overlap filter")
+    tokenizer = AutoTokenizer.from_pretrained(args.tokenizer, local_files_only=True)
+    path = hf_hub_download("ehovy/race", "all/train-00000-of-00001.parquet", revision=RACE,
+                           repo_type="dataset", token=False)
+    candidates = list(race_examples(pq.ParquetFile(path)))
+    rng.shuffle(candidates)
+    reading, reading_dev = take_split(accepted(tokenizer, matcher, candidates, set()), 10000)
+    train = reading + rng.sample(base["train"], 6000)
+    rng.shuffle(train)
+    dev = dict(base["dev"], race=reading_dev)
+    sources = dict(replay=hashlib.sha256(replay_raw).hexdigest(), race=RACE)
+    encoded = json.dumps(dict(train=train, dev=dev, excluded=inventory, sources=sources),
+                         separators=(",", ":")).encode()
     args.output.write_bytes(encoded)
     print(f"{args.output}: {len(train)} examples sha256={hashlib.sha256(encoded).hexdigest()}", flush=True)
 
@@ -241,13 +273,16 @@ def main():
     for name in ("tokenizer", "math_choices", "output"):
         build.add_argument(name, type=Path)
     followup = commands.add_parser("prepare-followup")
-    for name in ("tokenizer", "replay", "output"):
-        followup.add_argument(name, type=Path)
+    reading = commands.add_parser("prepare-reading")
+    for build_replay in (followup, reading):
+        for name in ("tokenizer", "replay", "output"):
+            build_replay.add_argument(name, type=Path)
     run = commands.add_parser("train")
     for name in ("parent", "choices", "output"):
         run.add_argument(name, type=Path)
     args = parser.parse_args()
-    {"prepare": prepare, "prepare-followup": prepare_followup, "train": train}[args.command](args)
+    {"prepare": prepare, "prepare-followup": prepare_followup, "prepare-reading": prepare_reading,
+     "train": train}[args.command](args)
 
 
 if __name__ == "__main__":
