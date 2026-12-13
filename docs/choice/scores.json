@@ -1,0 +1,277 @@
+{
+  "base": {
+    "checkpoint": "Katsugachi/parth-ckpt",
+    "revision": "7a4e752d183f8763a6d4c7f8e6f23928d713188f",
+    "step": 1500,
+    "parameters": 138437376,
+    "device": "cpu",
+    "ranked_dtype": "float32",
+    "num_fewshot": 0,
+    "limit": null,
+    "lm_eval_version": "0.4.12",
+    "metrics": {
+      "arc_challenge": 28.58361774744027,
+      "arc_easy": 47.76936026936027,
+      "piqa": 65.77801958650707,
+      "hellaswag": 36.28759211312488,
+      "arithmark3": 39.7
+    },
+    "samples": {
+      "arc_challenge": 1172,
+      "arc_easy": 2376,
+      "piqa": 1838,
+      "hellaswag": 10042,
+      "arithmark3": 1000
+    },
+    "legacy": {
+      "intelligence_index": 21.0725517812916,
+      "avg": 44.98552517700806
+    },
+    "space_revision": "f948835c77db6de953b014ac0b0f1f071bedd451",
+    "current": {
+      "public_contribution": 17.11328373379049,
+      "arithmark4_must_exceed": 110.82518599828566,
+      "ceiling_at_perfect_math": 37.11328373379049
+    }
+  },
+  "v1-ce": {
+    "checkpoint": "v1-ce",
+    "limit": null,
+    "num_fewshot": 0,
+    "ranked_dtype": "float32",
+    "metrics": {
+      "arc_easy": 58.080808080808076,
+      "arc_challenge": 30.034129692832767,
+      "hellaswag": 36.37721569408484,
+      "piqa": 65.01632208922742,
+      "arithmark3": 40.0
+    },
+    "samples": {
+      "arc_easy": 2376,
+      "arc_challenge": 1172,
+      "hellaswag": 10042,
+      "piqa": 1838,
+      "arithmark3": 1000
+    },
+    "projection": {
+      "public_contribution": 18.829926298576492,
+      "arithmark4_must_exceed": 104.38777638033815,
+      "ceiling_at_perfect_math": 38.829926298576495
+    },
+    "lm_eval_version": "0.4.12",
+    "torch": "2.11.0+cu130",
+    "legacy": {
+      "intelligence_index": 22.907458525934754,
+      "avg": 46.36275166753317
+    },
+    "vs_base": {
+      "arc_easy": {
+        "gains": 388,
+        "losses": 143
+      },
+      "arc_challenge": {
+        "gains": 73,
+        "losses": 56
+      },
+      "hellaswag": {
+        "gains": 112,
+        "losses": 103
+      },
+      "piqa": {
+        "gains": 65,
+        "losses": 79
+      },
+      "arithmark3": {
+        "gains": 20,
+        "losses": 17
+      }
+    },
+    "dev_hits": {
+      "sciq": 89,
+      "openbookqa": 49,
+      "commonsense": 49,
+      "swag": 69,
+      "math": 106
+    }
+  },
+  "v1-rank": {
+    "checkpoint": "v1-rank",
+    "limit": null,
+    "num_fewshot": 0,
+    "ranked_dtype": "float32",
+    "metrics": {
+      "arc_easy": 56.22895622895623,
+      "arc_challenge": 29.86348122866894,
+      "hellaswag": 36.47679745070703,
+      "piqa": 65.39717083786725,
+      "arithmark3": 39.7
+    },
+    "samples": {
+      "arc_easy": 2376,
+      "arc_challenge": 1172,
+      "hellaswag": 10042,
+      "piqa": 1838,
+      "arithmark3": 1000
+    },
+    "projection": {
+      "public_contribution": 18.708896866247287,
+      "arithmark4_must_exceed": 104.84163675157268,
+      "ceiling_at_perfect_math": 38.70889686624729
+    },
+    "lm_eval_version": "0.4.12",
+    "torch": "2.11.0+cu130",
+    "legacy": {
+      "intelligence_index": 22.711880342034885,
+      "avg": 46.155046754346714
+    },
+    "vs_base": {
+      "arc_easy": {
+        "gains": 317,
+        "losses": 116
+      },
+      "arc_challenge": {
+        "gains": 64,
+        "losses": 49
+      },
+      "hellaswag": {
+        "gains": 64,
+        "losses": 45
+      },
+      "piqa": {
+        "gains": 41,
+        "losses": 48
+      },
+      "arithmark3": {
+        "gains": 11,
+        "losses": 11
+      }
+    },
+    "dev_hits": {
+      "sciq": 92,
+      "openbookqa": 41,
+      "commonsense": 53,
+      "swag": 68,
+      "math": 104
+    }
+  },
+  "v2-ce": {
+    "checkpoint": "v2-ce",
+    "limit": null,
+    "num_fewshot": 0,
+    "ranked_dtype": "float32",
+    "metrics": {
+      "arc_easy": 58.62794612794613,
+      "arc_challenge": 31.14334470989761,
+      "hellaswag": 36.138219478191594,
+      "piqa": 64.90750816104462,
+      "arithmark3": 40.300000000000004
+    },
+    "samples": {
+      "arc_easy": 2376,
+      "arc_challenge": 1172,
+      "hellaswag": 10042,
+      "piqa": 1838,
+      "arithmark3": 1000
+    },
+    "projection": {
+      "public_contribution": 18.981378538197472,
+      "arithmark4_must_exceed": 103.81983048175948,
+      "ceiling_at_perfect_math": 38.98137853819747
+    },
+    "lm_eval_version": "0.4.12",
+    "torch": "2.11.0+cu130",
+    "legacy": {
+      "intelligence_index": 23.134293018696034,
+      "avg": 46.55784326453952
+    },
+    "vs_base": {
+      "arc_easy": {
+        "gains": 407,
+        "losses": 149
+      },
+      "arc_challenge": {
+        "gains": 97,
+        "losses": 67
+      },
+      "hellaswag": {
+        "gains": 234,
+        "losses": 249
+      },
+      "piqa": {
+        "gains": 74,
+        "losses": 90
+      },
+      "arithmark3": {
+        "gains": 31,
+        "losses": 25
+      }
+    },
+    "dev_hits": {
+      "sciq": 93,
+      "openbookqa": 50,
+      "commonsense": 58,
+      "swag": 65,
+      "math": 113
+    }
+  },
+  "v2-rank": {
+    "checkpoint": "v2-rank",
+    "limit": null,
+    "num_fewshot": 0,
+    "ranked_dtype": "float32",
+    "metrics": {
+      "arc_easy": 61.40572390572391,
+      "arc_challenge": 32.593856655290104,
+      "hellaswag": 37.62198765186218,
+      "piqa": 66.81175190424375,
+      "arithmark3": 40.1
+    },
+    "samples": {
+      "arc_easy": 2376,
+      "arc_challenge": 1172,
+      "hellaswag": 10042,
+      "piqa": 1838,
+      "arithmark3": 1000
+    },
+    "projection": {
+      "public_contribution": 21.276233169327934,
+      "arithmark4_must_exceed": 95.21412561502025,
+      "ceiling_at_perfect_math": 41.27623316932794
+    },
+    "lm_eval_version": "0.4.12",
+    "torch": "2.11.0+cu130",
+    "legacy": {
+      "intelligence_index": 25.44453179497162,
+      "avg": 47.88338245915323
+    },
+    "vs_base": {
+      "arc_easy": {
+        "gains": 454,
+        "losses": 130
+      },
+      "arc_challenge": {
+        "gains": 107,
+        "losses": 60
+      },
+      "hellaswag": {
+        "gains": 278,
+        "losses": 144
+      },
+      "piqa": {
+        "gains": 86,
+        "losses": 67
+      },
+      "arithmark3": {
+        "gains": 30,
+        "losses": 26
+      }
+    },
+    "dev_hits": {
+      "sciq": 94,
+      "openbookqa": 58,
+      "commonsense": 56,
+      "swag": 72,
+      "math": 115
+    }
+  }
+}

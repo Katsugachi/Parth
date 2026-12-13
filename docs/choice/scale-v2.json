@@ -1,0 +1,87 @@
+{
+  "dev": {
+    "inputs": [
+      "f87262c7f0b858428e4a19a9a5f67aff3e7d4c21518111888380c1328b5e44f9",
+      "42856467efe4973bfd4e9ed00b77eeb2377bce21d70e47b628889f8f9b5b0e96"
+    ],
+    "train": 27986,
+    "hits": {
+      "ce": {
+        "sciq": 93,
+        "openbookqa": 50,
+        "commonsense": 58,
+        "swag": 65,
+        "math": 113
+      },
+      "rank": {
+        "sciq": 94,
+        "openbookqa": 58,
+        "commonsense": 56,
+        "swag": 72,
+        "math": 115
+      }
+    }
+  },
+  "ce": {
+    "checkpoint": "ce",
+    "limit": null,
+    "num_fewshot": 0,
+    "ranked_dtype": "float32",
+    "metrics": {
+      "arc_easy": 58.62794612794613,
+      "arc_challenge": 31.14334470989761,
+      "hellaswag": 36.138219478191594,
+      "piqa": 64.90750816104462,
+      "arithmark3": 40.300000000000004
+    },
+    "samples": {
+      "arc_easy": 2376,
+      "arc_challenge": 1172,
+      "hellaswag": 10042,
+      "piqa": 1838,
+      "arithmark3": 1000
+    },
+    "projection": {
+      "public_contribution": 18.981378538197472,
+      "arithmark4_must_exceed": 103.81983048175948,
+      "ceiling_at_perfect_math": 38.98137853819747
+    },
+    "lm_eval_version": "0.4.12",
+    "torch": "2.11.0+cu130",
+    "legacy": {
+      "intelligence_index": 23.134293018696034,
+      "avg": 46.55784326453952
+    }
+  },
+  "rank": {
+    "checkpoint": "rank",
+    "limit": null,
+    "num_fewshot": 0,
+    "ranked_dtype": "float32",
+    "metrics": {
+      "arc_easy": 61.40572390572391,
+      "arc_challenge": 32.593856655290104,
+      "hellaswag": 37.62198765186218,
+      "piqa": 66.81175190424375,
+      "arithmark3": 40.1
+    },
+    "samples": {
+      "arc_easy": 2376,
+      "arc_challenge": 1172,
+      "hellaswag": 10042,
+      "piqa": 1838,
+      "arithmark3": 1000
+    },
+    "projection": {
+      "public_contribution": 21.276233169327934,
+      "arithmark4_must_exceed": 95.21412561502025,
+      "ceiling_at_perfect_math": 41.27623316932794
+    },
+    "lm_eval_version": "0.4.12",
+    "torch": "2.11.0+cu130",
+    "legacy": {
+      "intelligence_index": 25.44453179497162,
+      "avg": 47.88338245915323
+    }
+  }
+}

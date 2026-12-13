@@ -2,6 +2,15 @@
 
 Small chat assistant LLM. Work in progress.
 
+## Choice ranking experiments
+
+The [experiment report](docs/choice/README.md) covers the 138M checkpoint,
+training recipe, comparisons, limitations and next experiments. The best completed
+run scores **25.44** on the historical ArithMark-3 index, up from **21.07**.
+The current Open SLM Index requires private ArithMark-4 evaluation.
+See the [private checkpoint archive](https://huggingface.co/Katsugachi/parth-ckpt/tree/parth-choice-ranking/choice)
+and [verified file hashes](docs/choice/sha256.json).
+
 ## Open SLM evaluation
 
 Install with Python 3.11 or newer: `python -m pip install -r requirements-eval.txt`.
