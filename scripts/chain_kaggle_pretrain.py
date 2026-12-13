@@ -14,7 +14,7 @@ from scripts.push_kaggle_pretrain import (
 )
 
 from parth.data.manifest import parse_manifest
-from parth.data.matched import OBJECTIVE, RUN, verify_manifests
+from parth.data.matched import OBJECTIVE, PARTS, RUN, verify_manifests
 from parth.data.shards import sha256_file
 from parth.train.checkpoint import Checkpoints
 from parth.train.local_checkpoint import POINTER, read_checkpoint, valid_cursor
@@ -129,7 +129,10 @@ def distillation_budget(args, progress, length):
         parts, revision = verify_manifests(paths, allow_prefix=not matched_arm)
         if len(parts) != len(args.data_kernel):
             raise ValueError("matched manifests must cover the selected CPU kernels")
-        return min(args.tokens, sum(manifest["total_tokens"] for _, manifest in parts)), revision
+        available = sum(manifest["total_tokens"] for _, manifest in parts)
+        if len(parts) < PARTS:
+            available -= length  # Reserve the TPU trainer's next-token lookahead row.
+        return min(args.tokens, available), revision
     manifest_path = getattr(args, "data_manifest", None)
     if manifest_path is None:
         if progress is not None:
