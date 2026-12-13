@@ -1,5 +1,7 @@
 import unittest
 from collections import Counter
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -9,6 +11,10 @@ from scripts import train_chat_transfer as sft
 
 
 class ChatTransferTest(unittest.TestCase):
+    def test_prepare_requires_npz_suffix_before_reading_data(self):
+        with self.assertRaisesRegex(ValueError, r"\.npz suffix"):
+            sft.prepare(SimpleNamespace(output=Path("out/chat")))
+
     def test_assistant_batch_shifts_mask_and_excludes_prompt_and_padding(self):
         rows = np.array([[1, 4, 5, TARGET | 8, TARGET | 2, 0],
                          [1, 4, TARGET | 9, TARGET | 2, 0, 0]], dtype=np.uint16)

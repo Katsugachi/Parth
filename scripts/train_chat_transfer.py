@@ -67,6 +67,8 @@ def filter_rows(tokenizer, matcher, source, seen, counters, limit):
 
 
 def prepare(args):
+    if args.output.suffix != ".npz":
+        raise ValueError("SFT data output must have a .npz suffix")
     tokenizer = Tokenizer.from_file(str(args.parent / "tokenizer.json"))
     if tokenizer.get_vocab_size() > TARGET:
         raise ValueError("assistant target bit overlaps the vocabulary")
