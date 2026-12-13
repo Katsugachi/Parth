@@ -381,6 +381,26 @@ selected mount from `verify_manifests(..., allow_prefix=True)`. The TPU trainer
 accepts the saved prefix or a longer contiguous prefix with unchanged earlier
 manifests; the scratch A/B launcher still requires all seven parts.
 
+To submit that continuation through the resumable Kaggle chain, put the
+converted checkpoint's `latest.json` and state file at the root of a private
+Kaggle seed dataset, and archive the same checkpoint to the private HF branch
+`parth-tpu-continue`. Set the checkpoint run to `parth-tpu-continue` when
+converting. Pass the absolute token target from the converted schedule:
+
+```sh
+refs=()
+for i in {00..05}; do
+  refs+=(--data-kernel "katsugachi/parth-matched-build-$i/1")
+done
+python -m scripts.chain_kaggle_pretrain tpu --workspace "$TPU_WORK" \
+  --run matched-10b --tokens "$TARGET_TOKENS" --part-manifests "$WORK/manifests" \
+  --checkpoint-run parth-tpu-continue --checkpoint-branch parth-tpu-continue \
+  --resume-dataset katsugachi/parth-t4-continue-seed "${refs[@]}" --submit-only
+```
+
+Keep the chain workspace. Rerun the same command without `--submit-only` to
+archive the finished job and continue from its checkpoint in the next session.
+
 ## T4 knowledge-distillation proxy pilot
 
 Use the pinned [SmolLM2-1.7B](https://huggingface.co/HuggingFaceTB/SmolLM2-1.7B)

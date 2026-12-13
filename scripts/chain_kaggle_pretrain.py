@@ -9,10 +9,12 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from scripts.push_kaggle_matched_data import BUILD_KERNELS
-from scripts.push_kaggle_pretrain import DISTILL_KERNELS, KERNELS, MATCHED_KERNELS, SFT_KERNELS, SUBMISSION_PREFIX, push
+from scripts.push_kaggle_pretrain import (
+    DISTILL_KERNELS, KERNELS, MATCHED_CONTINUATION, MATCHED_KERNELS, SFT_KERNELS, SUBMISSION_PREFIX, push,
+)
 
 from parth.data.manifest import parse_manifest
-from parth.data.matched import OBJECTIVE, RUN, TOKENS, verify_manifests
+from parth.data.matched import OBJECTIVE, RUN, verify_manifests
 from parth.data.shards import sha256_file
 from parth.train.checkpoint import Checkpoints
 from parth.train.local_checkpoint import POINTER, read_checkpoint, valid_cursor
@@ -35,7 +37,8 @@ def latest_kernel(kernel):
             if error.response.status_code == 404:
                 return 0, None, None
             if (error.response.status_code == 403
-                    and kernel in (*SFT_KERNELS.values(), *DISTILL_KERNELS.values(), *MATCHED_KERNELS.values())):
+                    and kernel in (*SFT_KERNELS.values(), *DISTILL_KERNELS.values(), *MATCHED_KERNELS.values(),
+                                   MATCHED_CONTINUATION)):
                 existing = subprocess.check_output(
                     ["kaggle", "kernels", "list", "--mine", "--search", request.kernel_slug, "--format", "json"],
                     text=True,
@@ -122,8 +125,11 @@ def distillation_budget(args, progress, length):
     matched_arm = getattr(args, "matched_arm", None)
     objective = OBJECTIVE if matched_arm else "sequence-level-next-token"
     if parts_dir := getattr(args, "part_manifests", None):
-        _, revision = verify_manifests(list(parts_dir.rglob("manifest.json")))
-        return min(args.tokens, TOKENS), revision
+        paths = list(parts_dir.rglob("manifest.json"))
+        parts, revision = verify_manifests(paths, allow_prefix=not matched_arm)
+        if len(parts) != len(args.data_kernel):
+            raise ValueError("matched manifests must cover the selected CPU kernels")
+        return min(args.tokens, sum(manifest["total_tokens"] for _, manifest in parts)), revision
     manifest_path = getattr(args, "data_manifest", None)
     if manifest_path is None:
         if progress is not None:
@@ -146,6 +152,7 @@ def distillation_budget(args, progress, length):
 def run(args):
     distill = getattr(args, "distill", False)
     matched_arm = getattr(args, "matched_arm", None)
+    continuation = bool(getattr(args, "data_kernel", None) and not matched_arm)
     from_base = bool(getattr(args, "base_run", None))
     if from_base and not getattr(args, "base_kernel", None):
         stage = "distillation" if distill else "SFT"
@@ -153,12 +160,12 @@ def run(args):
     args.workspace.mkdir(parents=True, exist_ok=True)
     journal = args.workspace / "chain.json"
     progress = json.loads(journal.read_text()) if journal.exists() else None
-    kernel = (MATCHED_KERNELS[matched_arm] if matched_arm else
+    kernel = (MATCHED_CONTINUATION if continuation else MATCHED_KERNELS[matched_arm] if matched_arm else
               (DISTILL_KERNELS if distill else SFT_KERNELS if from_base else KERNELS)[args.backend])
     batch_rows = args.batch_per_device * (2 if args.backend == "cuda" else 8)
     length = (MATCHED_MODELS[matched_arm] if matched_arm else Decoder()).length
     tokens, data_revision = (distillation_budget(args, progress, length)
-                             if distill or matched_arm else (args.tokens, None))
+                             if distill or matched_arm or continuation else (args.tokens, None))
     resume_dataset = getattr(args, "resume_dataset", None)
     controls = {"workspace", "stop_after_version", "max_sessions", "submit_only", "data_manifest", "part_manifests"}
     optional = {"base_run", "base_step", "base_kernel", "base_sha256", "peak_lr", "resume_dataset",
@@ -180,7 +187,8 @@ def run(args):
         if resume_dataset:
             seed = checkpoint_store(args).latest(args.checkpoint_run)
             if (seed is None or seed["backend"] != args.backend or seed["batch_rows"] != batch_rows
-                    or seed["data"]["runs"] != args.run or not valid_cursor(seed)):
+                    or seed["data"]["runs"] != args.run or not valid_cursor(seed)
+                    or (continuation and not seed.get("matched_parts"))):
                 raise ValueError("resume dataset requires a matching durable checkpoint")
             progress.update(completed_step=seed["step"], row_offset=seed.get("row_offset", 0))
     row_offset = progress.get("row_offset", 0)
@@ -282,9 +290,9 @@ def push_next(args, limit, previous, submission_id, resume_dataset=None, *, data
     if matched_arm := getattr(args, "matched_arm", None):
         arguments += ["--matched-arm", matched_arm, "--seed", "17"]
         options["matched_arm"] = matched_arm
-        if data_kernels := getattr(args, "data_kernel", None):
-            arguments += ["--matched-kernel-parts"]
-            options["data_kernels"] = data_kernels
+    if data_kernels := getattr(args, "data_kernel", None):
+        arguments += ["--matched-kernel-parts"]
+        options["data_kernels"] = data_kernels
     if resume_dataset:
         options["resume_dataset"] = resume_dataset
     if getattr(args, "base_run", None):
@@ -351,25 +359,32 @@ def main():
     if bool(args.dataset_source) == bool(args.data_kernel):
         parser.error("use either dataset sources or matched CPU kernel outputs")
     if args.data_kernel:
-        if (not args.matched_arm or args.run != [RUN] or args.data_manifest
-                or len(args.data_kernel) != len(BUILD_KERNELS)
+        if (args.run != [RUN] or args.data_manifest or len(args.data_kernel) > len(BUILD_KERNELS)
+                or (args.matched_arm and len(args.data_kernel) != len(BUILD_KERNELS))
                 or not all(re.fullmatch(kernel + r"/[1-9][0-9]*", ref)
-                           for kernel, ref in zip(BUILD_KERNELS, args.data_kernel, strict=True))):
-            parser.error("specify the seven versioned matched CPU kernels in part order")
+                           for kernel, ref in zip(BUILD_KERNELS, args.data_kernel))):
+            parser.error("specify versioned matched CPU kernels in part order (all seven for scratch arms)")
+        if not args.matched_arm and (args.backend != "tpu" or not args.resume_dataset or args.base_run
+                                     or args.distill or args.append_mounted_runs
+                                     or args.checkpoint_branch != MATCHED_CONTINUATION.split("/")[1]
+                                     or args.checkpoint_run != args.checkpoint_branch):
+            parser.error("matched continuation requires a TPU resume dataset and its dedicated checkpoint branch/run")
         args.dataset_source = []
     if args.part_manifests and not args.data_kernel:
         parser.error("--part-manifests requires --data-kernel")
     if args.data_manifest and not (args.distill or args.matched_arm):
         parser.error("--data-manifest requires --distill or --matched-arm")
-    if ((args.distill or args.matched_arm) and not (args.data_manifest or args.part_manifests)
+    if ((args.distill or args.matched_arm or args.data_kernel) and not (args.data_manifest or args.part_manifests)
             and not (args.workspace / "chain.json").is_file()):
         parser.error("a new corpus-pinned chain requires --data-manifest for the mirrored corpus")
     if args.base_sha256 and not args.distill:
         parser.error("--base-sha256 requires --distill")
     if args.base_kernel and not args.base_run:
         parser.error("--base-kernel requires --base-run")
-    if args.resume_dataset and (args.base_run or args.resume_dataset.split("/")[-1] != "parth-checkpoint"):
-        parser.error("--resume-dataset requires pretraining and a private dataset named parth-checkpoint")
+    if args.resume_dataset and (args.base_run or (not args.data_kernel
+                                                 and args.resume_dataset.split("/")[-1] != "parth-checkpoint")):
+        parser.error("--resume-dataset requires pretraining and a private dataset named parth-checkpoint "
+                     "unless using matched continuation")
     if args.append_mounted_runs and (args.base_run or not (args.workspace / "chain.json").is_file()):
         parser.error("--append-mounted-runs requires an existing pretraining chain journal")
     if any(value is not None and value < 1 for value in (args.stop_after_version, args.max_sessions)):

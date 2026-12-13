@@ -167,6 +167,8 @@ def main(argv=None):
                         help="Allow appending pinned Kaggle runs after the saved pretraining data")
     parser.add_argument("--local-checkpoints", type=Path, help="Write checkpoints to this local directory")
     parser.add_argument("--kaggle-resume-step", type=int, help="Require this checkpoint step in the Kaggle inputs")
+    parser.add_argument("--kaggle-checkpoint-input", default="parth-checkpoint",
+                        help="Directory name of the mounted checkpoint")
     parser.add_argument("--kaggle-data-revision", help="Required revision of a single mounted Kaggle data run")
     parser.add_argument("--resume-from", help="Initialize a new checkpoint run from another run's latest step")
     parser.add_argument("--sft", action="store_true", help="Train only on assistant targets")
@@ -200,6 +202,15 @@ def main(argv=None):
         parser.error("--mounted-data and --local-checkpoints must be used together")
     if args.kaggle_resume_step is not None and (args.kaggle_resume_step < 0 or not args.mounted_data):
         parser.error("--kaggle-resume-step must be nonnegative and requires Kaggle inputs")
+    if args.kaggle_checkpoint_input != "parth-checkpoint":
+        from parth.data.manifest import run_prefix
+
+        try:
+            run_prefix(args.kaggle_checkpoint_input)
+        except ValueError as error:
+            parser.error(str(error))
+        if args.kaggle_resume_step is None:
+            parser.error("--kaggle-checkpoint-input requires --kaggle-resume-step")
     if args.kaggle_data_revision is not None and (not args.mounted_data or len(args.run) != 1):
         parser.error("--kaggle-data-revision requires a single mounted data run")
     if args.append_mounted_runs and (args.kaggle_resume_step is None or args.sft):
@@ -228,7 +239,7 @@ def main(argv=None):
 
             checkpoints = LocalCheckpoints(args.local_checkpoints,
                                            args.mounted_data if args.kaggle_resume_step is not None else None,
-                                           args.kaggle_resume_step)
+                                           args.kaggle_resume_step, args.kaggle_checkpoint_input)
         else:
             from .checkpoint import Checkpoints
 
