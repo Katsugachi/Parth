@@ -19,6 +19,19 @@ from scripts import train_choice_curriculum as curriculum
 
 
 class NumericalTransferTest(unittest.TestCase):
+    def test_replay_builders_reject_input_aliases_before_writing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            replay = Path(directory) / "input.json"
+            replay.write_text("original")
+            alias = replay.with_name("alias.json")
+            alias.symlink_to(replay)
+            for build in (curriculum.prepare_followup, curriculum.prepare_reading,
+                          curriculum.prepare_procedure, curriculum.prepare_combined):
+                with self.subTest(builder=build.__name__), self.assertRaisesRegex(ValueError, "input curriculum"):
+                    build(SimpleNamespace(output=alias, replay=replay,
+                                          curricula=[replay.with_name("another.json"), replay]))
+            self.assertEqual(replay.read_text(), "original")
+
     def test_combined_deduplicates_replay_and_only_supervises_clean_assistant_targets(self):
         def pair(prefix):
             return [[prefix, 4], [prefix, 5]], 1, [1, 2], 1

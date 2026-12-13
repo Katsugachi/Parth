@@ -170,7 +170,13 @@ def take_split(rows, count):
     raise ValueError(f"insufficient filtered data: {len(train)} train and {len(dev)} dev")
 
 
+def reject_input_output_collision(output, inputs):
+    if any(output.resolve() == path.resolve() for path in inputs):
+        raise ValueError("output must not overwrite an input curriculum")
+
+
 def prepare_followup(args):
+    reject_input_output_collision(args.output, (args.replay,))
     base = json.loads(args.replay.read_text())
     rng = random.Random(SEED + 1)
     matcher, inventory = load_matcher(include_short_contexts=True)
@@ -216,6 +222,7 @@ def wiqa_examples(parquet):
 
 
 def prepare_passage(args, name, repo, file, revision, rows):
+    reject_input_output_collision(args.output, (args.replay,))
     replay_raw = args.replay.read_bytes()
     base = json.loads(replay_raw)
     rng = random.Random(SEED + 2)
@@ -287,6 +294,7 @@ def combine_curricula(curricula, assistant_rows, rng, assistant_count):
 
 
 def prepare_combined(args):
+    reject_input_output_collision(args.output, args.curricula)
     rng = random.Random(SEED + 3)
     inputs = [path.read_bytes() for path in args.curricula]
     curricula = [json.loads(raw) for raw in inputs]
