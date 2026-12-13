@@ -1,0 +1,22 @@
+[
+  ["F1", "I found a smooth oval stone with tiny pits. Is that enough to tell it's a meteorite? Give one reason."],
+  ["F2", "Why would a baker reach for a kitchen scale rather than a measuring cup for flour?"],
+  ["F3", "A squirrel buried an acorn in my flowerpot. What kind of tree could grow if the acorn sprouts?"],
+  ["F4", "Can a paper calendar tell me the current time? Explain in one short sentence."],
+  ["E1", "In two sentences, explain why a cold metal handrail can feel colder than a wooden one next to it."],
+  ["E2", "How can a wool sweater keep me warm without making any heat itself?"],
+  ["E3", "Why does my reflection in the back of a shiny spoon look smaller? Keep it simple."],
+  ["E4", "Explain to a child why a suitcase with wheels is easier to move than the same suitcase without wheels."],
+  ["A1", "I spilled plain water on my library book. What should I do first, and who should I tell?"],
+  ["A2", "My neighbor is practicing the trumpet while I work. Suggest one considerate way to ask for a quieter hour."],
+  ["A3", "I need to remember to bring a parcel on my next trip out. Suggest two easy reminders I can set up now."],
+  ["A4", "I opened a jar of jam, but the label is gone. Give one safe way to decide what to do with it."],
+  ["R1", "A craft kit has three bags with seven beads per bag. I use five beads. How many remain? Show one line of math."],
+  ["R2", "The museum opens at 10:15. I arrive twenty minutes early. What time do I arrive?"],
+  ["R3", "Ravi sits immediately left of Kim, and Kim sits immediately left of Rosa. Who is in the middle?"],
+  ["R4", "I put a blue sock in the left drawer and a green sock in the right drawer, then swap the two socks. Which drawer now holds the green sock?"],
+  ["W1", "Write a one-sentence thank-you to Jun for watering my basil while I was away."],
+  ["W2", "Rewrite this in plain English: 'Please retain this receipt for subsequent reference.'"],
+  ["W3", "Write a short sign asking visitors to close the garden gate so the rabbits stay inside."],
+  ["W4", "Write a friendly text to Imani saying I'll bring the board game but need her to bring pencils."]
+]
