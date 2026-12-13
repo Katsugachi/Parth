@@ -31,15 +31,23 @@ class NumericalTransferTest(unittest.TestCase):
         self.assertCountEqual(result["train"], [pair(1), pair(3), ([[1, 5]], 1, [2], 0)])
         self.assertEqual(result["dev"], base["dev"])
 
-    def test_wiqa_groups_by_causal_graph_and_uses_labeled_choice(self):
+    def test_wiqa_holds_out_normalized_passages_across_graphs_and_uses_labeled_choice(self):
         rows = [{"question_para_step": ["First step.", "", "Second step."], "metadata_graph_id": "144",
                  "question_stem": "What changes?", "choices": {"text": ["more", "less", "no effect"],
                                                                 "label": ["A", "B", "C"]},
                  "answer_label_as_choice": "B"}]
+        rows.append(dict(rows[0], question_para_step=[" first step ", "SECOND STEP!"],
+                         metadata_graph_id="145", question_stem="What happens?"))
         parquet = SimpleNamespace(iter_batches=lambda: [SimpleNamespace(to_pylist=lambda: rows)])
-        self.assertEqual(list(curriculum.wiqa_examples(parquet)),
-                         [("144", "First step.\nSecond step.\nQuestion: What changes?\nAnswer:",
-                           ["more", "less", "no effect"], 1)])
+        first, second = curriculum.wiqa_examples(parquet)
+        self.assertEqual(first, ("First step.\nSecond step.", "First step.\nSecond step.\nQuestion: What changes?\nAnswer:",
+                                 ["more", "less", "no effect"], 1))
+        self.assertEqual(curriculum.group_key(first[0]), curriculum.group_key(second[0]))
+        with (patch.object(curriculum, "contains_overlap", return_value=False),
+              patch.object(curriculum, "encode", side_effect=lambda _, prompt, *args: prompt)):
+            accepted = list(curriculum.accepted(None, None, [first, second], set()))
+        self.assertEqual(len(accepted), 2)
+        self.assertEqual(accepted[0][0], accepted[1][0])
 
     def test_race_uses_article_as_the_holdout_group_and_decodes_answer_letters(self):
         rows = [{"article": "Shared article.", "question": "What happened?", "options": ["a", "b", "c", "d"],

@@ -211,9 +211,8 @@ def wiqa_examples(parquet):
     for batch in parquet.iter_batches():
         for row in batch.to_pylist():
             steps = "\n".join(step.strip() for step in row["question_para_step"] if step.strip())
-            group = row["metadata_graph_id"]
             prompt = f"{steps}\nQuestion: {row['question_stem'].strip()}\nAnswer:"
-            yield group, prompt, row["choices"]["text"], row["choices"]["label"].index(row["answer_label_as_choice"])
+            yield steps, prompt, row["choices"]["text"], row["choices"]["label"].index(row["answer_label_as_choice"])
 
 
 def prepare_passage(args, name, repo, file, revision, rows):
