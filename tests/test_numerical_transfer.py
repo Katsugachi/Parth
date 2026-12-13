@@ -19,6 +19,16 @@ from scripts import train_choice_curriculum as curriculum
 
 
 class NumericalTransferTest(unittest.TestCase):
+    def test_wiqa_groups_by_causal_graph_and_uses_labeled_choice(self):
+        rows = [{"question_para_step": ["First step.", "", "Second step."], "metadata_graph_id": "144",
+                 "question_stem": "What changes?", "choices": {"text": ["more", "less", "no effect"],
+                                                                "label": ["A", "B", "C"]},
+                 "answer_label_as_choice": "B"}]
+        parquet = SimpleNamespace(iter_batches=lambda: [SimpleNamespace(to_pylist=lambda: rows)])
+        self.assertEqual(list(curriculum.wiqa_examples(parquet)),
+                         [("144", "First step.\nSecond step.\nQuestion: What changes?\nAnswer:",
+                           ["more", "less", "no effect"], 1)])
+
     def test_race_uses_article_as_the_holdout_group_and_decodes_answer_letters(self):
         rows = [{"article": "Shared article.", "question": "What happened?", "options": ["a", "b", "c", "d"],
                  "answer": "D"}]

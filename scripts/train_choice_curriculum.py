@@ -32,6 +32,7 @@ SEED = 43
 QASC = "1da6b05db6d6eb37ec563e74d7d091946b4e4b84"
 HELPFUL = "09be8c5bbc57cb3887f3a9732ad6aa7ec602a1fa"
 RACE = "2fec9fd81f1dc971569a9b729c43f2f0e6436637"
+WIQA = "762ae337e9418a7d8f0de6686f5a8bc2f379d0cc"
 TURN = re.compile(r"\n\n(Human|Assistant):")
 
 
@@ -206,27 +207,43 @@ def race_examples(parquet):
             yield article, prompt, row["options"], "ABCD".index(row["answer"])
 
 
-def prepare_reading(args):
+def wiqa_examples(parquet):
+    for batch in parquet.iter_batches():
+        for row in batch.to_pylist():
+            steps = "\n".join(step.strip() for step in row["question_para_step"] if step.strip())
+            group = row["metadata_graph_id"]
+            prompt = f"{steps}\nQuestion: {row['question_stem'].strip()}\nAnswer:"
+            yield group, prompt, row["choices"]["text"], row["choices"]["label"].index(row["answer_label_as_choice"])
+
+
+def prepare_passage(args, name, repo, file, revision, rows):
     replay_raw = args.replay.read_bytes()
     base = json.loads(replay_raw)
     rng = random.Random(SEED + 2)
     matcher, inventory = load_matcher(include_short_contexts=True)
     if base["excluded"] != inventory:
-        raise ValueError("reading replay used a different overlap filter")
+        raise ValueError(f"{name} replay used a different overlap filter")
     tokenizer = AutoTokenizer.from_pretrained(args.tokenizer, local_files_only=True)
-    path = hf_hub_download("ehovy/race", "all/train-00000-of-00001.parquet", revision=RACE,
-                           repo_type="dataset", token=False)
-    candidates = list(race_examples(pq.ParquetFile(path)))
+    path = hf_hub_download(repo, file, revision=revision, repo_type="dataset", token=False)
+    candidates = list(rows(pq.ParquetFile(path)))
     rng.shuffle(candidates)
     reading, reading_dev = take_split(accepted(tokenizer, matcher, candidates, set()), 10000)
     train = reading + rng.sample(base["train"], 6000)
     rng.shuffle(train)
-    dev = dict(base["dev"], race=reading_dev)
-    sources = dict(replay=hashlib.sha256(replay_raw).hexdigest(), race=RACE)
+    dev = dict(base["dev"], **{name: reading_dev})
+    sources = {"replay": hashlib.sha256(replay_raw).hexdigest(), name: revision}
     encoded = json.dumps(dict(train=train, dev=dev, excluded=inventory, sources=sources),
                          separators=(",", ":")).encode()
     args.output.write_bytes(encoded)
     print(f"{args.output}: {len(train)} examples sha256={hashlib.sha256(encoded).hexdigest()}", flush=True)
+
+
+def prepare_reading(args):
+    prepare_passage(args, "race", "ehovy/race", "all/train-00000-of-00001.parquet", RACE, race_examples)
+
+
+def prepare_procedure(args):
+    prepare_passage(args, "wiqa", "allenai/wiqa", "default/train/0000.parquet", WIQA, wiqa_examples)
 
 
 def train(args):
@@ -274,7 +291,8 @@ def main():
         build.add_argument(name, type=Path)
     followup = commands.add_parser("prepare-followup")
     reading = commands.add_parser("prepare-reading")
-    for build_replay in (followup, reading):
+    procedure = commands.add_parser("prepare-procedure")
+    for build_replay in (followup, reading, procedure):
         for name in ("tokenizer", "replay", "output"):
             build_replay.add_argument(name, type=Path)
     run = commands.add_parser("train")
@@ -282,7 +300,7 @@ def main():
         run.add_argument(name, type=Path)
     args = parser.parse_args()
     {"prepare": prepare, "prepare-followup": prepare_followup, "prepare-reading": prepare_reading,
-     "train": train}[args.command](args)
+     "prepare-procedure": prepare_procedure, "train": train}[args.command](args)
 
 
 if __name__ == "__main__":
