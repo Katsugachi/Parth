@@ -135,3 +135,28 @@ The separate OpenThink TPU trial starts from the original base and optimizes
 masked assistant tokens. Validation loss alone cannot establish an index gain.
 V3 and TPU jobs were queued at the release check. Their scripts are included.
 No weights or scores are attributed to unfinished work.
+
+## Assistant-masked continuation
+
+`scripts.train_chat_transfer` continues a local Parth HF export on assistant
+tokens (including the turn-ending EOS). It takes one ranking replay batch out
+of every eight optimizer steps; the other steps use assistant-token CE, not
+the choice loss. The data builder uses pinned smol-smoltalk chat and rewriting
+subsets and Orca Math worked answers, excludes the fixed chat prompts, and
+uses the pinned public benchmark overlap filter. Supply the overlap-filtered
+`second.json` from `scripts.train_choice_curriculum prepare` for replay.
+
+```bash
+python -m scripts.train_chat_transfer prepare "$PARENT" sft-rows.npz
+python -m scripts.train_chat_transfer train "$PARENT" masked-sft \
+  --data sft-rows.npz --replay "$CURRICULA/second.json" \
+  --mid-step 9000 --steps 18000 --lr 1e-5
+for checkpoint in mid final; do
+  python -m scripts.manual_chat --hf-checkpoint "masked-sft/$checkpoint" --prompts
+  python -m scripts.run_leaderboard_eval "masked-sft/$checkpoint" \
+    --device cuda --dtype float32 --batch-size 32 --output-dir "eval-$checkpoint"
+done
+```
+
+These scores are historical; public overlap filtering does not verify private
+ArithMark-4 separation or supervised-transfer eligibility.
