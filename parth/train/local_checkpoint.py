@@ -27,10 +27,11 @@ def read_checkpoint(directory):
 
 
 class LocalCheckpoints:
-    def __init__(self, output, input_root=None, expected_step=None):
+    def __init__(self, output, input_root=None, expected_step=None, input_name=DIRECTORY):
         self.output = output
         self.input_root = input_root
         self.expected_step = expected_step
+        self.input_name = input_name
         self.state = None
 
     def latest(self, run):
@@ -48,7 +49,7 @@ class LocalCheckpoints:
         run_prefix(run)
         if self.input_root is None:
             return None
-        matches = [path.parent for path in self.input_root.rglob(f"{DIRECTORY}/{POINTER}")]
+        matches = [path.parent for path in self.input_root.rglob(f"{self.input_name}/{POINTER}")]
         if len(matches) != 1:
             raise ValueError(f"expected exactly one Kaggle input checkpoint, found {len(matches)}")
         meta, state = read_checkpoint(matches[0])

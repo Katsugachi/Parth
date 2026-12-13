@@ -11,12 +11,89 @@ from unittest.mock import patch
 from parth.data.matched import LENGTH, OBJECTIVE, PARTS, RUN, TOKENIZER_SHA, TOKENS, piece, verify_manifests
 from parth.data.shards import sha256_file
 from parth.train.data import resolve_matched_kernels
+from parth.train.local_checkpoint import LocalCheckpoints
 from parth.train.pretrain import prepare
 from parth.train.throughput import Decoder
-from scripts import launch_kaggle_matched, push_kaggle_matched_data
+from scripts import chain_kaggle_pretrain, launch_kaggle_matched, push_kaggle_matched_data
+from scripts.chain_kaggle_pretrain import distillation_budget, push_next
 
 
 class MatchedKaggleTest(unittest.TestCase):
+    def test_chain_submits_and_resumes_the_dedicated_matched_continuation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            refs = [f"{kernel}/1" for kernel in push_kaggle_matched_data.BUILD_KERNELS[:6]]
+            self.write_parts(root, range(6))
+            args = SimpleNamespace(
+                part_manifests=root, data_kernel=refs, tokens=TOKENS, backend="tpu", run=[RUN],
+                checkpoint_run="parth-tpu-continue", resume_dataset="owner/parth-t4-continue-seed",
+                session_seconds=31200, checkpoint_seconds=840, batch_per_device=1, log_every=100,
+                timeout=32400, dataset_source=[],
+            )
+            tokens, revision = distillation_budget(args, None, LENGTH)
+            self.assertEqual(tokens, piece(5, "a" * 40)["end"] - LENGTH)
+            previous = 97968
+
+            def submit(command, *, text):
+                folder = Path(command[command.index("--path") + 1])
+                meta = json.loads((folder / "kernel-metadata.json").read_text())
+                code = (folder / "train_kernel.py").read_text()
+                self.assertEqual(meta["id"], "katsugachi/parth-tpu-continue")
+                self.assertTrue(meta["enable_tpu"])
+                self.assertTrue(meta["is_private"])
+                self.assertFalse(meta["enable_internet"])
+                self.assertIn(repr(revision), code)
+                self.assertIn("'--matched-kernel-parts'", code)
+                if meta["dataset_sources"]:
+                    self.assertEqual(meta["dataset_sources"], [args.resume_dataset])
+                    self.assertEqual(meta["kernel_sources"], refs)
+                    self.assertIn("'--kaggle-checkpoint-input', 'parth-t4-continue-seed'", code)
+                else:
+                    self.assertEqual(meta["kernel_sources"], [*refs, meta["id"]])
+                    self.assertNotIn("--kaggle-checkpoint-input", code)
+                return "Kernel version 1 successfully pushed"
+
+            with patch("scripts.push_kaggle_pretrain.subprocess.check_output", side_effect=submit) as push:
+                push_next(args, 305175, previous, "initial", args.resume_dataset, data_revision=revision)
+                push_next(args, 305175, previous + 100, "resume", data_revision=revision)
+                self.assertEqual(push.call_count, 2)
+
+            state = root / "state.npz"
+            state.write_bytes(b"seed")
+            seed_dir = root / "inputs/parth-t4-continue-seed"
+            LocalCheckpoints(seed_dir).save(args.checkpoint_run, dict(backend="tpu", step=previous, row=783748,
+                                                                       loss=2.54), state)
+            mounted = LocalCheckpoints(root / "output", root / "inputs", previous, seed_dir.name)
+            self.assertEqual(mounted.download(mounted.latest(args.checkpoint_run), None).read_bytes(), b"seed")
+
+    def test_batch_aligned_matched_chain_stops_at_last_trainable_batch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_parts(root, range(6))
+            args = SimpleNamespace(
+                workspace=root / "chain", part_manifests=root, tokens=TOKENS, backend="tpu",
+                data_kernel=[f"{kernel}/1" for kernel in push_kaggle_matched_data.BUILD_KERNELS[:6]],
+                run=[RUN], checkpoint_run="parth-tpu-continue", resume_dataset="owner/seed",
+                batch_per_device=1,
+            )
+            seed = dict(backend="tpu", batch_rows=8, step=10, row=80, data={"runs": [RUN]},
+                        matched_parts=[True])
+            prefix_rows = piece(5, "a" * 40)["end"] // LENGTH
+            last_step = (prefix_rows - 1) // 8
+            with (patch.object(chain_kaggle_pretrain, "checkpoint_store") as store,
+                  patch.object(chain_kaggle_pretrain, "latest_kernel", return_value=(0, None, None)),
+                  patch.object(chain_kaggle_pretrain, "push_next", return_value=1) as push,
+                  patch.object(chain_kaggle_pretrain, "await_session"),
+                  patch.object(chain_kaggle_pretrain, "archive", side_effect=[last_step]) as archive):
+                store.return_value.latest.return_value = seed
+                chain_kaggle_pretrain.run(args)
+                args.part_manifests = None
+                chain_kaggle_pretrain.run(args)
+
+            push.assert_called_once()
+            self.assertEqual(push.call_args.args[1], last_step)
+            archive.assert_called_once_with("katsugachi/parth-tpu-continue/1", args, seed["step"], last_step)
+
     def test_continue_arm_without_its_journal_stops_before_kaggle(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

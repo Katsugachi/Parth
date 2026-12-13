@@ -13,6 +13,7 @@ KERNELS = {"cuda": "katsugachi/parth-t4-pretrain-pilot", "tpu": "katsugachi/part
 SFT_KERNELS = {"cuda": "katsugachi/parth-sft-t4", "tpu": "katsugachi/parth-sft-tpu"}
 DISTILL_KERNELS = {"tpu": "katsugachi/parth-distill-tpu"}
 MATCHED_KERNELS = {"a": "katsugachi/parth-matched-10b-a", "b": "katsugachi/parth-matched-10b-b"}
+MATCHED_CONTINUATION = "katsugachi/parth-tpu-continue"
 SUBMISSION_PREFIX = "# parth-submission: "
 
 
@@ -26,9 +27,12 @@ def push(backend, datasets, trainer_args, timeout=32400, previous_step=None, *, 
         raise ValueError("a resume dataset requires a pretraining resume step and no base kernel")
     if matched_arm and (backend != "tpu" or sft or distill or base_kernel or resume_dataset):
         raise ValueError("matched arms require scratch TPU chains")
-    if data_kernels and (not matched_arm or datasets):
+    continuation = bool(data_kernels and not matched_arm)
+    if continuation and (backend != "tpu" or sft or distill or base_kernel or previous_step is None):
+        raise ValueError("a matched continuation requires a TPU pretraining checkpoint")
+    if data_kernels and datasets:
         raise ValueError("matched data kernel outputs replace dataset sources")
-    kernel = (MATCHED_KERNELS[matched_arm] if matched_arm else
+    kernel = (MATCHED_CONTINUATION if continuation else MATCHED_KERNELS[matched_arm] if matched_arm else
               (DISTILL_KERNELS if distill else SFT_KERNELS if sft else KERNELS)[backend])
     root = Path(__file__).resolve().parents[1]
     bundle = io.BytesIO()
@@ -42,6 +46,8 @@ def push(backend, datasets, trainer_args, timeout=32400, previous_step=None, *, 
                  "--local-checkpoints", "/kaggle/working/parth-checkpoint"]
     if previous_step is not None:
         arguments += ["--kaggle-resume-step", str(previous_step)]
+    if continuation and resume_dataset:
+        arguments += ["--kaggle-checkpoint-input", resume_dataset.split("/")[-1]]
     code = f"""import base64
 import io
 import subprocess
