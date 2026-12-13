@@ -1,15 +1,44 @@
+import gzip
 import json
 import re
+import tempfile
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
+from pathlib import Path
 from unittest.mock import patch
 
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import Whitespace
+
+from parth.train.chat import chat_tokens
 from scripts import manual_chat, train_numerical_transfer as pilot
 from scripts import train_choice_curriculum as curriculum
 
 
 class NumericalTransferTest(unittest.TestCase):
+    def test_helpful_pairs_use_native_assistant_targets_and_exclude_chat_probes(self):
+        specials = ["<|bos|>", "<|eos|>", "<|pad|>", "<|system|>", "<|user|>", "<|assistant|>", "[UNK]"]
+        tokens = [*specials, "hello", "answer", "other"]
+        tokenizer = Tokenizer(WordLevel({token: i for i, token in enumerate(tokens)}, unk_token="[UNK]"))
+        tokenizer.pre_tokenizer = Whitespace()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "helpful.jsonl.gz"
+            with gzip.open(path, "wt", encoding="utf-8") as stream:
+                for prompt in ("hello", manual_chat.PROMPTS[0]):
+                    prefix = f"\n\nHuman: {prompt}\n\nAssistant: "
+                    print(json.dumps(dict(chosen=prefix + "answer", rejected=prefix + "other")), file=stream)
+            with (patch.object(curriculum, "hf_hub_download", return_value=path),
+                  patch.object(curriculum, "contains_overlap", return_value=False)):
+                (_, (rows, start, _, label)), = list(curriculum.helpful_examples(tokenizer, None, curriculum.random.Random(1)))
+        messages = [("system", "You are Parth, a helpful chat assistant."), ("user", "hello")]
+        prefix, _ = chat_tokens(tokenizer, messages, generate=True)
+        gold, _ = chat_tokens(tokenizer, [*messages, ("assistant", "answer")])
+        self.assertEqual(start, len(prefix))
+        self.assertEqual(rows[label], gold)
+        self.assertTrue(all(row[:start] == prefix for row in rows))
+
     def test_choice_curriculum_keeps_shared_contexts_on_one_side_of_holdout(self):
         contexts = ["Shared story.", "Different setting.", "A third passage."]
         source = [(context, f"{context} Question {i}", ["yes", "no"], 0)

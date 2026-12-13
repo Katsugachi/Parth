@@ -1,18 +1,23 @@
 """Build two fresh choice-ranking curricula and train one local T4 pass at a time."""
 
 import argparse
+import gzip
 import hashlib
 import json
 import random
+import re
 from pathlib import Path
 from time import perf_counter
 
 import pyarrow.parquet as pq
 import torch
 from huggingface_hub import hf_hub_download
+from tokenizers import Tokenizer
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from parth.data.decontam import contains_overlap, load_matcher, words
+from parth.train.chat import chat_tokens
+from scripts.manual_chat import PROMPTS
 from scripts.train_choice_pilot import encode, examples, fit, validate
 from scripts.train_numerical_transfer import BATCH_SIZE, LR, batch_tokens, compare
 
@@ -24,6 +29,9 @@ SOURCES = {
 REPLAY = 4000
 DEV = 128
 SEED = 43
+QASC = "1da6b05db6d6eb37ec563e74d7d091946b4e4b84"
+HELPFUL = "09be8c5bbc57cb3887f3a9732ad6aa7ec602a1fa"
+TURN = re.compile(r"\n\n(Human|Assistant):")
 
 
 def fresh_examples(name, revision):
@@ -115,6 +123,80 @@ def prepare(args):
         print(f"{path}: {len(rows)} examples sha256={hashlib.sha256(path.read_bytes()).hexdigest()}", flush=True)
 
 
+def helpful_examples(tokenizer, matcher, rng):
+    path = hf_hub_download("Anthropic/hh-rlhf", "helpful-base/train.jsonl.gz",
+                           revision=HELPFUL, repo_type="dataset", token=False)
+    with gzip.open(path, "rt", encoding="utf-8") as stream:
+        candidates = [json.loads(line) for line in stream]
+    rng.shuffle(candidates)
+    reserved = {group_key(prompt) for prompt in PROMPTS}
+    seen = set()
+    for record in candidates:
+        chosen, rejected = (TURN.split(record[name]) for name in ("chosen", "rejected"))
+        if (len(chosen) != 5 or len(rejected) != 5 or chosen[:4] != rejected[:4]
+                or chosen[1:4:2] != ["Human", "Assistant"]):
+            continue
+        prompt, right, wrong = chosen[2].strip(), chosen[-1].strip(), rejected[-1].strip()
+        key = group_key(prompt)
+        if (not key or key in seen or key in reserved or not right or not wrong or right == wrong
+                or any(contains_overlap(matcher, s) for s in (prompt, right, wrong, f"{prompt} {right}",
+                                                              f"{prompt} {wrong}"))):
+            continue
+        messages = [("system", "You are Parth, a helpful chat assistant."), ("user", prompt)]
+        try:
+            prefix, _ = chat_tokens(tokenizer, messages, generate=True)
+            rows = [chat_tokens(tokenizer, [*messages, ("assistant", text)])[0] for text in (right, wrong)]
+        except ValueError:
+            continue
+        if rows[0] == rows[1] or max(map(len, rows)) > 160:
+            continue
+        seen.add(key)
+        ordered = [(rows[0], len(right), 1), (rows[1], len(wrong), 0)]
+        rng.shuffle(ordered)
+        tokens, lengths, labels = zip(*ordered)
+        yield holdout(key), (tokens, len(prefix), lengths, labels.index(1))
+
+
+def take_split(rows, count):
+    train, dev = [], []
+    for held_out, item in rows:
+        target, cap = (dev, DEV) if held_out else (train, count)
+        if len(target) < cap:
+            target.append(item)
+        if len(train) == count and len(dev) == DEV:
+            return train, dev
+    raise ValueError(f"insufficient filtered follow-up data: {len(train)} train and {len(dev)} dev")
+
+
+def prepare_followup(args):
+    base = json.loads(args.replay.read_text())
+    rng = random.Random(SEED + 1)
+    matcher, inventory = load_matcher(include_short_contexts=True)
+    if base["excluded"] != inventory:
+        raise ValueError("follow-up replay used a different overlap filter")
+    hf_tokenizer = AutoTokenizer.from_pretrained(args.tokenizer, local_files_only=True)
+    path = hf_hub_download("allenai/qasc", "default/train/0000.parquet", revision=QASC,
+                           repo_type="dataset", token=False)
+    candidates = []
+    for row in pq.read_table(path).to_pylist():
+        prompt = f"Question: {row['question'].strip()}\nAnswer:"
+        candidates.append((prompt, prompt, row["choices"]["text"], row["choices"]["label"].index(row["answerKey"])))
+    rng.shuffle(candidates)
+    science, science_dev = take_split(accepted(hf_tokenizer, matcher, candidates, set()), 4500)
+    tokenizer = Tokenizer.from_file(str(args.tokenizer / "tokenizer.json"))
+    chat, chat_dev = take_split(helpful_examples(tokenizer, matcher, rng), 4500)
+    replay = rng.sample(base["train"], 9000)
+    train = science + chat + replay
+    rng.shuffle(train)
+    dev = dict(base["dev"], qasc=science_dev, helpful=chat_dev)
+    payload = dict(train=train, dev=dev, excluded=inventory,
+                   sources=dict(replay=hashlib.sha256(args.replay.read_bytes()).hexdigest(),
+                                qasc=QASC, helpful_base=HELPFUL))
+    encoded = json.dumps(payload, separators=(",", ":")).encode()
+    args.output.write_bytes(encoded)
+    print(f"{args.output}: {len(train)} examples sha256={hashlib.sha256(encoded).hexdigest()}", flush=True)
+
+
 def train(args):
     if args.output.exists() or not torch.cuda.is_available():
         raise ValueError("requires a fresh output directory and a CUDA GPU")
@@ -158,11 +240,14 @@ def main():
     build = commands.add_parser("prepare")
     for name in ("tokenizer", "math_choices", "output"):
         build.add_argument(name, type=Path)
+    followup = commands.add_parser("prepare-followup")
+    for name in ("tokenizer", "replay", "output"):
+        followup.add_argument(name, type=Path)
     run = commands.add_parser("train")
     for name in ("parent", "choices", "output"):
         run.add_argument(name, type=Path)
     args = parser.parse_args()
-    (prepare if args.command == "prepare" else train)(args)
+    {"prepare": prepare, "prepare-followup": prepare_followup, "train": train}[args.command](args)
 
 
 if __name__ == "__main__":
