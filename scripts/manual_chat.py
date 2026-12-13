@@ -54,6 +54,26 @@ def load_model(model, backend, path, pad):
     return logits
 
 
+def load_hf_export(path):
+    import torch
+    from tokenizers import Tokenizer
+    from transformers import AutoModelForCausalLM
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = AutoModelForCausalLM.from_pretrained(path, dtype=torch.float32, local_files_only=True).to(device).eval()
+    tokenizer = Tokenizer.from_file(str(path / "tokenizer.json"))
+    if tokenizer.get_vocab_size() != model.config.vocab_size:
+        raise ValueError("tokenizer vocabulary does not match the checkpoint")
+
+    @torch.inference_mode()
+    def logits(ids):
+        with torch.autocast(device.type, dtype=torch.float16):
+            return model(torch.tensor([ids], device=device), use_cache=False,
+                         logits_to_keep=1).logits[0, 0].float().cpu().numpy()
+
+    return tokenizer, model.config.max_position_embeddings, logits
+
+
 def reply(tokenizer, logits, messages, context, max_new, temperature, top_k, rng):
     special = special_ids(tokenizer)
     eos = special["<|eos|>"]
@@ -143,6 +163,7 @@ def main():
     parser.add_argument("--tokenizer", type=Path)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--checkpoint", type=Path, help="Local parth-checkpoint directory")
+    source.add_argument("--hf-checkpoint", type=Path, help="Local Parth Transformers export")
     source.add_argument("--run", help="Checkpoint run in the private HF repo")
     source.add_argument("--kd-checkpoint", type=Path, help="Run fixed prompts on a KD proxy HF export")
     parser.add_argument("--checkpoint-repo", default="Katsugachi/parth-ckpt")
@@ -164,36 +185,39 @@ def main():
             parser.error("--kd-checkpoint requires --prompts and does not support voting")
         kd_samples(args.kd_checkpoint, args.max_new, args.temperature, args.top_k, args.seed)
         return
-    if args.tokenizer is None:
-        parser.error("--tokenizer is required unless using --kd-checkpoint")
-
-    if args.checkpoint:
-        meta, path = read_checkpoint(args.checkpoint)
-        if sha256_file(path) != meta["sha256"]:
-            raise ValueError("local checkpoint checksum mismatch")
+    if args.hf_checkpoint:
+        tokenizer, context, logits = load_hf_export(args.hf_checkpoint)
     else:
-        store = Checkpoints(args.checkpoint_repo)
-        meta = store.latest(args.run)
-        if not meta:
-            raise ValueError(f"checkpoint run not found: {args.run}")
-        path = store.download(meta, None)
+        if args.tokenizer is None:
+            parser.error("--tokenizer is required for native checkpoints")
+        if args.checkpoint:
+            meta, path = read_checkpoint(args.checkpoint)
+            if sha256_file(path) != meta["sha256"]:
+                raise ValueError("local checkpoint checksum mismatch")
+        else:
+            store = Checkpoints(args.checkpoint_repo)
+            meta = store.latest(args.run)
+            if not meta:
+                raise ValueError(f"checkpoint run not found: {args.run}")
+            path = store.download(meta, None)
 
-    from tokenizers import Tokenizer
+        from tokenizers import Tokenizer
 
-    model = Decoder(**meta["model"])
-    special = special_ids(Tokenizer.from_file(str(args.tokenizer)))
-    tokenizer = validate_tokenizer(args.tokenizer, {"sha256": meta["data"]["tokenizer"],
-                                                     "vocab_size": model.vocab, "special_tokens": special})
-    logits = load_model(model, meta["backend"], path, special["<|pad|>"])
+        model = Decoder(**meta["model"])
+        special = special_ids(Tokenizer.from_file(str(args.tokenizer)))
+        tokenizer = validate_tokenizer(args.tokenizer, {"sha256": meta["data"]["tokenizer"],
+                                                         "vocab_size": model.vocab, "special_tokens": special})
+        context = model.length
+        logits = load_model(model, meta["backend"], path, special["<|pad|>"])
     rng = np.random.default_rng(args.seed)
     voting_rng = np.random.default_rng(args.seed + 1)
     system = [("system", args.system)] if args.system else []
 
     def respond(messages, temperature):
-        return reply(tokenizer, logits, messages, model.length, args.max_new, temperature, args.top_k, rng)
+        return reply(tokenizer, logits, messages, context, args.max_new, temperature, args.top_k, rng)
 
     def vote(messages, first):
-        return consensus_reply(first, lambda: reply(tokenizer, logits, messages, model.length,
+        return consensus_reply(first, lambda: reply(tokenizer, logits, messages, context,
                                args.max_new, args.temperature, args.top_k, voting_rng), args.chat_samples)
 
     if args.prompts:

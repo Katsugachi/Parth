@@ -1,0 +1,55 @@
+import json
+import re
+import unittest
+from contextlib import redirect_stdout
+from io import StringIO
+from unittest.mock import patch
+
+from scripts import manual_chat, train_numerical_transfer as pilot
+
+
+class NumericalTransferTest(unittest.TestCase):
+    def test_splits_are_disjoint_filtered_and_use_answer_token_lengths(self):
+        prompts = []
+
+        def encode(tokenizer, prompt, choices, label, max_length):
+            a, op, b = re.search(r"(\d+) ([+*-]) (\d+)", prompt).groups()
+            self.assertNotEqual(a, "123")
+            self.assertEqual(int(choices[label]), pilot.OPS[op](int(a), int(b)))
+            prompts.append((int(a), op, int(b), prompt))
+            return [[1, *map(int, str(abs(int(choice))))] for choice in choices], 1, [0] * 4, label
+
+        with (patch.object(pilot, "encode", side_effect=encode),
+              patch.object(pilot, "contains_overlap", side_effect=lambda _, text: "123 " in text)):
+            splits = pilot.prepare(None, object())
+            original = prompts.copy()
+            prompts.clear()
+            self.assertEqual(pilot.prepare(None, object()), splits)
+            self.assertEqual(prompts, original)
+
+        self.assertEqual(len({row[:3] for row in prompts}), 1536)
+        self.assertEqual([len(examples) for examples in splits.values()], [1024, 128, 128, 128, 128])
+        self.assertTrue(all(op != "*" and a < 500 and not text.startswith("Give the integer")
+                            for a, op, _, text in prompts[:1024]))
+        self.assertTrue(all(op == "*" for _, op, _, _ in prompts[1152:1280]))
+        self.assertTrue(all(a >= 600 for a, _, _, _ in prompts[1280:1408]))
+        self.assertTrue(all(text.startswith("Give the integer") for _, _, _, text in prompts[1408:]))
+        for examples in splits.values():
+            for rows, start, lengths, _ in examples:
+                self.assertEqual(lengths, [len(row) - start for row in rows])
+
+    def test_hf_chat_uses_same_fixed_prompts_and_decoding_settings(self):
+        output = StringIO()
+        with (patch("sys.argv", ["manual_chat", "--hf-checkpoint", "export", "--prompts"]),
+              patch.object(manual_chat, "load_hf_export", return_value=("tokenizer", 2048, "logits")),
+              patch.object(manual_chat, "reply", return_value="answer") as reply,
+              redirect_stdout(output)):
+            manual_chat.main()
+
+        self.assertEqual([json.loads(line)["prompt"] for line in output.getvalue().splitlines()],
+                         list(manual_chat.PROMPTS))
+        for prompt, greedy, sampled in zip(manual_chat.PROMPTS, reply.call_args_list[::2],
+                                           reply.call_args_list[1::2], strict=True):
+            for call, temperature in ((greedy, 0), (sampled, 0.8)):
+                messages = [("system", "You are Parth, a helpful chat assistant."), ("user", prompt)]
+                self.assertEqual(call.args[:-1], ("tokenizer", "logits", messages, 2048, 96, temperature, 40))
