@@ -246,6 +246,64 @@ def prepare_procedure(args):
     prepare_passage(args, "wiqa", "allenai/wiqa", "default/train/0000.parquet", WIQA, wiqa_examples)
 
 
+def item_prefix(item):
+    options, start, _, _ = item
+    return tuple(options[0][:start])
+
+
+def combine_curricula(curricula, assistant_rows, rng, assistant_count):
+    inventory = curricula[0]["excluded"]
+    dev = {}
+    for data in curricula:
+        if data["excluded"] != inventory:
+            raise ValueError("combined curricula used different overlap filters")
+        for name, items in data["dev"].items():
+            if dev.setdefault(name, items) != items:
+                raise ValueError(f"conflicting dev splits for {name}")
+
+    dev_prefixes = {item_prefix(item) for items in dev.values() for item in items}
+    seen = set(dev_prefixes)
+    train = []
+    for data in curricula:
+        for item in data["train"]:
+            key = item_prefix(item)
+            if key not in seen:
+                seen.add(key)
+                train.append(item)
+    assistant = []
+    assistant_seen = set(dev_prefixes)
+    for held_out, item in assistant_rows:
+        key = item_prefix(item)
+        if held_out or key in assistant_seen:
+            continue
+        assistant_seen.add(key)
+        options, start, lengths, gold = item
+        assistant.append(([options[gold]], start, [lengths[gold]], 0))
+    rng.shuffle(assistant)
+    if len(assistant) < assistant_count:
+        raise ValueError(f"insufficient assistant replay: {len(assistant)} clean examples")
+    train.extend(assistant[:assistant_count])
+    rng.shuffle(train)
+    return dict(train=train, dev=dev, excluded=inventory)
+
+
+def prepare_combined(args):
+    rng = random.Random(SEED + 3)
+    inputs = [path.read_bytes() for path in args.curricula]
+    curricula = [json.loads(raw) for raw in inputs]
+    matcher, inventory = load_matcher(include_short_contexts=True)
+    if curricula[0]["excluded"] != inventory:
+        raise ValueError("assistant replay used a different overlap filter")
+    tokenizer = Tokenizer.from_file(str(args.tokenizer / "tokenizer.json"))
+    assistant_count = 8000
+    data = combine_curricula(curricula, helpful_examples(tokenizer, matcher, rng), rng, assistant_count)
+    data["sources"] = dict(curricula=[hashlib.sha256(raw).hexdigest() for raw in inputs],
+                           helpful_base=HELPFUL, assistant_ce_examples=assistant_count)
+    encoded = json.dumps(data, separators=(",", ":")).encode()
+    args.output.write_bytes(encoded)
+    print(f"{args.output}: {len(data['train'])} examples sha256={hashlib.sha256(encoded).hexdigest()}", flush=True)
+
+
 def train(args):
     if args.output.exists() or not torch.cuda.is_available():
         raise ValueError("requires a fresh output directory and a CUDA GPU")
@@ -295,12 +353,17 @@ def main():
     for build_replay in (followup, reading, procedure):
         for name in ("tokenizer", "replay", "output"):
             build_replay.add_argument(name, type=Path)
+    combined = commands.add_parser("prepare-combined")
+    combined.add_argument("tokenizer", type=Path)
+    combined.add_argument("output", type=Path)
+    combined.add_argument("curricula", type=Path, nargs="+")
     run = commands.add_parser("train")
     for name in ("parent", "choices", "output"):
         run.add_argument(name, type=Path)
     args = parser.parse_args()
     {"prepare": prepare, "prepare-followup": prepare_followup, "prepare-reading": prepare_reading,
-     "prepare-procedure": prepare_procedure, "train": train}[args.command](args)
+     "prepare-procedure": prepare_procedure, "prepare-combined": prepare_combined,
+     "train": train}[args.command](args)
 
 
 if __name__ == "__main__":

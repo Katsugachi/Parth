@@ -19,6 +19,18 @@ from scripts import train_choice_curriculum as curriculum
 
 
 class NumericalTransferTest(unittest.TestCase):
+    def test_combined_deduplicates_replay_and_only_supervises_clean_assistant_targets(self):
+        def pair(prefix):
+            return [[prefix, 4], [prefix, 5]], 1, [1, 2], 1
+
+        base = dict(excluded=["pinned"], dev={"probe": [pair(2)]})
+        first = dict(base, train=[pair(1), pair(2)])
+        second = dict(base, train=[pair(1), pair(3)])
+        assistant = [(False, pair(1)), (False, pair(2)), (True, pair(6)), (False, pair(1))]
+        result = curriculum.combine_curricula([first, second], assistant, curriculum.random.Random(0), 1)
+        self.assertCountEqual(result["train"], [pair(1), pair(3), ([[1, 5]], 1, [2], 0)])
+        self.assertEqual(result["dev"], base["dev"])
+
     def test_wiqa_groups_by_causal_graph_and_uses_labeled_choice(self):
         rows = [{"question_para_step": ["First step.", "", "Second step."], "metadata_graph_id": "144",
                  "question_stem": "What changes?", "choices": {"text": ["more", "less", "no effect"],
