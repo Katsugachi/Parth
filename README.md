@@ -2,6 +2,12 @@
 
 Small chat assistant LLM. Work in progress.
 
+## Single-T4 chat experiment
+
+[Lightning instructions](docs/lightning-t4.md) for a private 138M dialogue
+fine-tune and blind comparison against the original step-1500 assistant.
+This experiment has no verified leaderboard result yet.
+
 ## Choice ranking experiments
 
 The [experiment report](docs/choice/README.md) covers the 138M checkpoint,
