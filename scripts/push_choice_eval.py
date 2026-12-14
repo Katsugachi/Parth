@@ -35,6 +35,7 @@ if '--score' not in sys.argv:
 output = Path('/kaggle/working')
 manifests = {manifests!r}
 continuation = {continuation!r}
+arms = ('near','balanced') if continuation == 'quant' else ('replay','mixed')
 if len(sys.argv) == 3 and sys.argv[1] == '--score':
     sys.path.insert(0, str(root))
     tag = sys.argv[2]
@@ -48,8 +49,9 @@ if len(sys.argv) == 3 and sys.argv[1] == '--score':
         net = AutoModelForCausalLM.from_pretrained(model,local_files_only=True,dtype=torch.float32).to('cuda')
         tokenizer = AutoTokenizer.from_pretrained(model,local_files_only=True)
         if continuation:
-            parent = json.loads((Path(model).parent/'rank-results.json').read_text())
-            if parent != data['parent'] or len(data['replay']) != len(data['mixed']):
+            parent_tag = Path(model).name
+            parent = json.loads((Path(model).parent/(parent_tag+'-results.json')).read_text())
+            if parent != data['parent'] or len(data[arms[0]]) != len(data[arms[1]]):
                 raise ValueError('Unexpected parent or unmatched training counts')
             data['train'] = data[tag]
         fit(net,data['train'],'rank' if continuation else tag,5e-6,8)
@@ -81,14 +83,14 @@ if len(sys.argv) == 3 and sys.argv[1] == '--score':
                   samples=counts,projection=project(metrics),lm_eval_version=version('lm-eval'),torch=torch.__version__)
     def save():
         if continuation:
-            prior = json.loads((Path(os.environ['PARTH_WEIGHTS']).parent/'rank-items.json').read_text())
+            prior = json.loads((Path(os.environ['PARTH_WEIGHTS']).parent/(parent_tag+'-items.json')).read_text())
             paired = {{}}
             for task, hits in items.items():
                 if hits.keys() == prior[task].keys():
                     gains = sum(v > prior[task][k] for k,v in hits.items())
                     losses = sum(v < prior[task][k] for k,v in hits.items())
                     paired[task] = dict(gains=gains,losses=losses)
-            report['paired_vs_v2'] = paired
+            report['paired_vs_v3' if continuation == 'quant' else 'paired_vs_v2'] = paired
         print('PARTH_RESULT '+json.dumps(report),flush=True)
         (output/(tag+'-results.json')).write_text(json.dumps(report))
         (output/(tag+'-items.json')).write_text(json.dumps(items))
@@ -122,9 +124,10 @@ else:
             verify(paths[d],d)
         if continuation:
             choices = paths[manifests[0]]
-            parent, = mounts.rglob('rank-results.json')
-            base = parent.parent/'rank'
-            targets = [(tag,base) for tag in ('replay','mixed')]
+            parent_tag = 'mixed' if continuation == 'quant' else 'rank'
+            parent, = mounts.rglob(parent_tag+'-results.json')
+            base = parent.parent/parent_tag
+            targets = [(tag,base) for tag in arms]
         else:
             base, choices = [paths[d] for d in manifests]
             targets = [(tag,base) for tag in ('ce','rank')]
@@ -167,6 +170,7 @@ def main():
     mode.add_argument("--train", nargs=2, type=Path, metavar=("BASE_DIR", "CHOICES_DIR"),
                       help="Train and evaluate both arms. Supply the choices dataset slug in place of the pilot kernel.")
     mode.add_argument("--continue-rank", type=Path, help="Matched replay and fresh ranking from pilot outputs")
+    mode.add_argument("--quant", type=Path, help="Compare arithmetic distractors from the mixed v3 checkpoint")
     args = parser.parse_args()
     score = None
     if args.base_am3:
@@ -177,14 +181,14 @@ def main():
         if abs(score - data["acc_norm"]) > 1e-9:
             parser.error("ArithMark-3 items disagree with reported accuracy")
     manifests = None
-    if args.train or args.continue_rank:
+    if args.train or args.continue_rank or args.quant:
         from scripts.push_choice_pilot import fingerprint, verify
 
-        inputs = args.train or [args.continue_rank]
+        inputs = args.train or [args.continue_rank or args.quant]
         manifests = [fingerprint(path / "checksums.json") for path in inputs]
         for path, digest in zip(inputs, manifests, strict=True):
             verify(path, digest)
-    worker = build_worker(score, args.both_arms, manifests, args.continue_rank is not None)
+    worker = build_worker(score, args.both_arms, manifests, 'quant' if args.quant else args.continue_rank is not None)
     compile(worker, "evaluate.py", "exec")
     metadata = {
         "id": args.kernel,

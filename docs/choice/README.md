@@ -1,8 +1,9 @@
-# Parth choice ranking · 13 December 2026
+# Parth choice ranking · 14 December 2026
 
-**Use v2-rank for the next experiment.** It improved every measured task over the
-138,437,376-parameter starting point. Most of the improvement came from ARC.
-Arithmetic transfer remains weak.
+**Use V3 mixed for the next experiment.** The 138,437,376-parameter model
+scored 29.99504 on the legacy index. V3 mixed and replay continued from
+V2 rank with fresh optimizers. Their language scores are close, while mixed
+gained 16.9 percentage points on ArithMark-3 relative to replay.
 
 [Private Transformers exports](https://huggingface.co/Katsugachi/parth-ckpt/tree/parth-choice-ranking/choice)
 · [Full results and paired counts](scores.json) · [SHA-256 manifest](sha256.json)
@@ -21,6 +22,17 @@ ARC-Easy, 1,172 ARC-Challenge, 10,042 HellaSwag, 1,838 PIQA and 1,000 math items
 | v1-rank | 3,840 | 56.23 | 29.86 | 36.48 | 65.40 | 39.70 | 22.71 |
 | v2-ce | 27,986 | 58.63 | 31.14 | 36.14 | 64.91 | 40.30 | 23.13 |
 | **v2-rank** | **27,986** | **61.41** | **32.59** | **37.62** | **66.81** | **40.10** | **25.44** |
+| v3-replay | +27,986 | 62.67 | 33.96 | 38.17 | 66.43 | 40.20 | 25.94 |
+| v3-mixed | +27,986 | 62.46 | 34.04 | 38.35 | 66.43 | 57.10 | **30.00** |
+
+The [private V3 output](https://www.kaggle.com/code/katsugachi/parth-rank-v3/output)
+contains the mixed and replay folders (v3-mixed and v3-replay in the manifest).
+Hugging Face private storage was full, so its archive ends at V2.
+The V3 results were checked against all saved item predictions.
+Relative to V2 rank, mixed fixed 247 AM3 errors and lost 77 correct answers.
+Replay fixed 18 and lost 17. Mixed lost seven net PIQA answers. The mixed
+recipe changed three sources together, so this comparison cannot isolate
+the effect of arithmetic stories.
 
 The historical baseline described as 21.08 rescored at 21.07255 on CPU.
 GPU runs used Kaggle T4s. We matched document hashes or math IDs for every
@@ -28,9 +40,9 @@ item and recomputed each accuracy. The [leaderboard](https://huggingface.co/spac
 at revision `f948835c77db6de953b014ac0b0f1f071bedd451` uses private
 ArithMark-4. No official score is available for these runs.
 
-For v2-rank the current index equals **21.2762 + (AM4 − 25) / 3.75**.
-Passing 40 requires AM4 above 95.2141% at these language scores. Even a
-hypothetical 70% AM4 gives 33.28. Language and arithmetic both need work.
+For V3 mixed the current index equals **21.7765 + (AM4 − 25) / 3.75**.
+Passing 40 requires AM4 above 93.3381% at these language scores. Even a
+hypothetical 70% AM4 gives 33.78. Language and arithmetic both need work.
 
 ## What changed
 
@@ -90,7 +102,8 @@ tokenizer = AutoTokenizer.from_pretrained(repo, **options)
 model = AutoModelForCausalLM.from_pretrained(repo, **options).eval()
 ```
 
-The other subfolders are base, ce256, rank256, story512, v1-ce, v1-rank
+For V3, use the extracted Kaggle mixed or replay folder as the local model path.
+The other Hugging Face subfolders are base, ce256, rank256, story512, v1-ce, v1-rank
 and v2-ce. The following local commands train only the strongest recipe.
 Use an empty output directory. The evaluator also runs unranked AM2.
 
@@ -115,7 +128,7 @@ python -m scripts.push_choice_eval "$OWNER/parth-scale-v2" "$OWNER/parth-choice-
 
 ## Where to push next
 
-1. **Resolve the v3 comparison first.** Both arms start from v2-rank and
+1. **V3 comparison (completed).** Both arms start from v2-rank and
    take 27,986 more examples. Replay reshuffles the previous set. Mixed uses
    12,000 fresh SWAG prompts, 6,000 WinoGrande prompts, 2,400 short arithmetic
    stories and 7,586 replay examples. Seed 31 sets the data order. Compare
@@ -133,7 +146,7 @@ python -m scripts.push_choice_eval "$OWNER/parth-scale-v2" "$OWNER/parth-choice-
 
 The separate OpenThink TPU trial starts from the original base and optimizes
 masked assistant tokens. Validation loss alone cannot establish an index gain.
-V3 and TPU jobs were queued at the release check. Their scripts are included.
+The TPU job remained queued at the December 14 check.
 No weights or scores are attributed to unfinished work.
 
 ## Assistant-masked continuation
@@ -160,3 +173,28 @@ done
 
 These scores are historical; public overlap filtering does not verify private
 ArithMark-4 separation or supervised-transfer eligibility.
+
+
+## V4 quantitative ranking
+
+[Kaggle run](https://www.kaggle.com/code/katsugachi/parth-quant-v4) was queued on December 14.
+Both arms continue V3 mixed with 20,480 new quantitative questions and
+8,192 examples sampled from the V2 training set. In each group of four,
+one quantity varies. The balanced arm reuses the four correct answers as
+the option set, so every option is correct once. The near arm draws three
+nearby incorrect numbers per question. Both arms see the same correct
+continuations, order, replay and optimizer settings. The distractor distances
+also differ, so a win would apply to the complete policy. The new math
+examples use token normalization. The original 640-item development set
+is unchanged.
+
+Use the original V3 run output in runs/parth-rank-v3 and the prepared V3
+curriculum in runs/rank-v3. The parent result must match the mounted
+checkpoint report. Run these commands only for a new experiment.
+
+```bash
+python -m scripts.prepare_quantitative
+python -m scripts.push_choice_pilot upload runs/quant-v4 --dataset "$OWNER/parth-quant-data-v4"
+# After the dataset becomes ready
+python -m scripts.push_choice_eval "$OWNER/parth-quant-v4" "$OWNER/parth-quant-data-v4" "$OWNER/parth-rank-v3" --quant runs/quant-v4
+```

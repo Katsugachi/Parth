@@ -64,5 +64,21 @@
     "story.json": "29448e22136f578060f94b68db90f249c364ed79a0cf7867eaf93c9621eda567",
     "tokenizer.json": "2dcf3a5fa372f75874b1cdf24d867e73c1c45ec338ab7a392665210ab5c880d6",
     "tokenizer_config.json": "2637bf4e5d6bbc5523edd5063d8d8211ebd61e7577e0d08b7875ce59c67920f8"
+  },
+  "v3-mixed": {
+    "config.json": "d8af5c6077ac87b1c5cc04d0a00f64dd367fb1c7d3c61eda70f0f991a1d66439",
+    "generation_config.json": "90a693be3b4d0a8e517b718d4379cf46321fdf0d8ecdbcf8b12955e395952330",
+    "model.safetensors": "a23497117f00c102a960f8cd6155c35f8d390a944d9ef60bc0b96c4d3a1e0ec1",
+    "special_tokens_map.json": "ddac39d78ab72fd43019deea8ce71550c5d893be9816fb2772bee73b0ce4059b",
+    "tokenizer.json": "2dcf3a5fa372f75874b1cdf24d867e73c1c45ec338ab7a392665210ab5c880d6",
+    "tokenizer_config.json": "2637bf4e5d6bbc5523edd5063d8d8211ebd61e7577e0d08b7875ce59c67920f8"
+  },
+  "v3-replay": {
+    "config.json": "d8af5c6077ac87b1c5cc04d0a00f64dd367fb1c7d3c61eda70f0f991a1d66439",
+    "generation_config.json": "90a693be3b4d0a8e517b718d4379cf46321fdf0d8ecdbcf8b12955e395952330",
+    "model.safetensors": "bb853deba93c1d7b32cb46faeedf3283d671890e25d6811815af76ce2b98b674",
+    "special_tokens_map.json": "ddac39d78ab72fd43019deea8ce71550c5d893be9816fb2772bee73b0ce4059b",
+    "tokenizer.json": "2dcf3a5fa372f75874b1cdf24d867e73c1c45ec338ab7a392665210ab5c880d6",
+    "tokenizer_config.json": "2637bf4e5d6bbc5523edd5063d8d8211ebd61e7577e0d08b7875ce59c67920f8"
   }
 }

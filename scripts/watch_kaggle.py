@@ -65,6 +65,8 @@ def check(ref):
         expected = {"training"} if "reasoning" in ref else {"ce", "rank"}
         if "parth-rank-v3/" in ref:
             expected = {"mixed", "replay"}
+        if "parth-quant-v4/" in ref:
+            expected = {"near", "balanced"}
         result["done"] = expected.issubset(reports)
     return result
 
